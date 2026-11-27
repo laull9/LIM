@@ -6,6 +6,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { Button } from './components/ui/button'
 import { Input } from './components/ui/input'
+import { CallOverlay } from './components/CallOverlay'
+import { ContactView } from './components/ContactView'
 import { ChatHeader } from './components/ChatHeader'
 import { Composer } from './components/Composer'
 import { InfoPanel } from './components/InfoPanel'
@@ -13,9 +15,10 @@ import { MessageList } from './components/MessageList'
 import { Rail } from './components/Rail'
 import { Sidebar } from './components/Sidebar'
 import { WaveLine, WaveMark, WaveStack } from './components/WaveDecor'
+import { contactName } from './chat/naming'
 import { ChatProvider } from './chat/store'
 import { useChat } from './chat/chat-context'
-import { downloadMedia, useMediaUrl } from './chat/media'
+import { useMediaDownload, useMediaUrl } from './chat/media'
 import {
   clearSavedAuth, identityFromAuth, loadSavedAuth, rotateAuth, saveAuth,
   stableDeviceId, browserDeviceName,
@@ -106,7 +109,7 @@ function Connect({ issue, enterAccount, enterDevice }: {
         <div className={styles.claim}>
           <WaveLine className="mb-6 w-24 text-tide" />
           <h1>用人名，<br />而不是设备号。</h1>
-          <p>注册一次账号，浏览器会自动登记为你的设备。消息保存在服务端，刷新、断线和换设备都能继续。</p>
+          <p>注册一次账号，浏览器会自动登记为你的设备。登录后可在不同设备查看会话目录。端到端加密会话需要单独授权设备。</p>
         </div>
 
         <div className={styles.caption}>
@@ -194,7 +197,7 @@ function Connect({ issue, enterAccount, enterDevice }: {
             {busy ? <><Loader2 className="animate-spin" /> 正在连接…</> : <>{mode === 'register' ? '创建并进入' : '进入会话'} <ArrowRight /></>}
           </Button>
 
-          <p className={styles.note}><Eye size={13} aria-hidden="true" /> 当前会话为宿主可读；端到端加密尚未启用</p>
+          <p className={styles.note}><Eye size={13} aria-hidden="true" /> 会话信息会标明端到端加密或宿主可读模式。</p>
         </form>
       </section>
     </main>
@@ -220,11 +223,12 @@ function Panel({ title, children, close }: { title: string; children: ReactNode;
 }
 
 function NewChatPanel({ close }: { close: () => void }) {
-  const { client, identity, contacts, refresh, openRoom, openSelfChat } = useChat()
+  const { client, identity, contacts, remarks, createChat, openSelfChat } = useChat()
   const [query, setQuery] = useState('')
   const [users, setUsers] = useState<Account[]>([])
   const [selected, setSelected] = useState<Account[]>([])
   const [title, setTitle] = useState('')
+  const [profile, setProfile] = useState<'mls' | 'host'>('mls')
   const [busy, setBusy] = useState(false)
   const [issue, setIssue] = useState('')
 
@@ -263,11 +267,7 @@ function NewChatPanel({ close }: { close: () => void }) {
     setBusy(true)
     setIssue('')
     try {
-      const room = await client.startConversation(identity.generation,
-        selected.map((user) => user.account), selected.length > 1 ? title.trim() : undefined,
-        new AbortController().signal)
-      refresh()
-      openRoom(room.conversation_id)
+      await createChat(selected.map((user) => user.account), selected.length > 1 ? title.trim() : undefined, profile)
       close()
     } catch (error) {
       setIssue(explain(error))
@@ -304,7 +304,7 @@ function NewChatPanel({ close }: { close: () => void }) {
           <button key={user.account} type="button" onClick={() => toggle(user)}
             className="flex w-full items-center justify-between gap-3 border-b border-border px-3 py-2.5 text-left last:border-b-0 hover:bg-accent">
             <span className="min-w-0">
-              <strong className="block truncate text-sm">{user.display_name}</strong>
+              <strong className="block truncate text-sm">{contactName(user, remarks)}</strong>
               <small className="block truncate text-xs text-muted-foreground">@{user.username}</small>
             </span>
             <span className={`grid size-5 place-items-center rounded-full border ${selected.some((entry) => entry.account === user.account) ? 'border-tide bg-tide text-white' : 'border-border'}`}>
@@ -318,7 +318,7 @@ function NewChatPanel({ close }: { close: () => void }) {
           {selected.map((user) => (
             <button key={user.account} type="button" onClick={() => toggle(user)}
               className="rounded-full bg-accent px-2.5 py-1 text-xs font-bold">
-              {user.display_name} ×
+              {contactName(user, remarks)} ×
             </button>
           ))}
         </div>
@@ -330,6 +330,19 @@ function NewChatPanel({ close }: { close: () => void }) {
             onChange={(event) => setTitle(event.target.value)} className="mt-1.5" />
         </>
       )}
+      <fieldset className="mt-4 grid gap-1.5" disabled={busy}>
+        <legend className="mb-1.5 text-xs font-bold">会话模式</legend>
+        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-border px-3 py-2 text-xs">
+          <input type="radio" name="chat-profile" checked={profile === 'mls'}
+            onChange={() => setProfile('mls')} className="mt-0.5 accent-tide" />
+          <span><strong className="block">端到端加密 (MLS)</strong>正文由获授权的成员设备解密。</span>
+        </label>
+        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-border px-3 py-2 text-xs">
+          <input type="radio" name="chat-profile" checked={profile === 'host'}
+            onChange={() => setProfile('host')} className="mt-0.5 accent-tide" />
+          <span><strong className="block">宿主可读 (Host)</strong>服务端可读取正文与附件。</span>
+        </label>
+      </fieldset>
       {issue && <p role="alert" className="mt-3 text-xs font-bold text-destructive">{issue}</p>}
       <Button type="button" className="mt-4 w-full justify-between" disabled={busy || selected.length === 0}
         onClick={() => void create()}>
@@ -339,8 +352,79 @@ function NewChatPanel({ close }: { close: () => void }) {
   )
 }
 
+function DeviceIdentity() {
+  const { mls } = useChat()
+  const [fingerprint, setFingerprint] = useState('')
+  const [input, setInput] = useState('')
+  const [output, setOutput] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [issue, setIssue] = useState('')
+
+  useEffect(() => {
+    let cancelled = false
+    void mls.ownFingerprint().then((value) => {
+      if (!cancelled) setFingerprint(value)
+    }).catch((error: unknown) => {
+      if (!cancelled) setIssue(explain(error))
+    })
+    return () => { cancelled = true }
+  }, [mls])
+
+  async function submitCode() {
+    setBusy(true)
+    setIssue('')
+    setOutput('')
+    const signal = new AbortController().signal
+    try {
+      if (fingerprint) {
+        setOutput(await mls.authorizeDevice(input, signal))
+      } else if (input.trim()) {
+        await mls.importAuthorization(input, signal)
+        setFingerprint(await mls.ownFingerprint())
+        setInput('')
+      } else {
+        setOutput(await mls.enrollmentCode())
+      }
+    } catch (error) {
+      setIssue(explain(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <details className="mt-4 rounded-xl border border-border px-3 py-2 text-xs">
+      <summary className="cursor-pointer font-bold">MLS 设备授权与本机安全码</summary>
+      <div className="mt-3 space-y-2">
+        {fingerprint ? (
+          <>
+            <p className="text-muted-foreground">通过可信渠道，把本机安全码交给联系人核对。</p>
+            <code className="block select-all break-words text-[10px]">{fingerprint.match(/.{1,4}/g)?.join(' ')}</code>
+            <p className="text-muted-foreground">在新设备生成申请码，核对设备归属后粘贴至此，生成授权码。</p>
+          </>
+        ) : (
+          <p className="text-muted-foreground">新设备可生成申请码，交给你的身份登记设备。收到授权码后粘贴至此。</p>
+        )}
+        <label htmlFor="device-authorization-code" className="font-bold">{fingerprint ? '新设备申请码' : '登记设备发来的授权码'}</label>
+        <Input id="device-authorization-code" value={input} onChange={(event) => setInput(event.target.value)}
+          autoComplete="off" spellCheck={false} />
+        <Button variant="secondary" size="sm" disabled={busy || (Boolean(fingerprint) && !input.trim())}
+          onClick={() => void submitCode()}>
+          {busy ? '处理中…' : fingerprint ? '签发授权码' : input.trim() ? '导入授权码' : '生成申请码'}
+        </Button>
+        {output && (
+          <code className="block select-all break-all rounded-md bg-muted p-2 text-[10px]" role="status">
+            {output}
+          </code>
+        )}
+        {issue && <p role="alert" className="text-destructive">{issue}</p>}
+      </div>
+    </details>
+  )
+}
+
 function DevicesPanel({ close }: { close: () => void }) {
-  const { client, identity, logout } = useChat()
+  const { client, identity, logout, refresh } = useChat()
   const [devices, setDevices] = useState<Device[]>([])
   const [busy, setBusy] = useState('')
   const [issue, setIssue] = useState('')
@@ -371,6 +455,7 @@ function DevicesPanel({ close }: { close: () => void }) {
         close()
       } else {
         await load(new AbortController().signal)
+        refresh()
       }
     } catch (error) {
       setIssue(explain(error))
@@ -416,9 +501,10 @@ function DevicesPanel({ close }: { close: () => void }) {
           </div>
         ))}
       </div>
+      <DeviceIdentity />
       {issue && <p role="alert" className="mt-3 text-xs font-bold text-destructive">{issue}</p>}
       <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-        撤销设备会结束该设备的登录，并阻止它继续读取会话。退出登录只结束当前访问会话；清除本机缓存会删除此浏览器保存的消息副本。
+        撤销设备会结束该设备的登录，并阻止它继续读取会话。退出登录只结束当前访问会话；清除本机缓存会删除此浏览器保存的消息、MLS 设备身份与解密状态。
       </p>
       <div className="mt-4 flex flex-col gap-2">
         <Button variant="secondary" onClick={() => void logout()}><LogIn /> 退出当前登录</Button>
@@ -438,8 +524,10 @@ function Workspace() {
 }
 
 function LightboxOverlay() {
-  const { client, identity, lightbox, setLightbox } = useChat()
-  const { url, loading } = useMediaUrl(lightbox?.roomId, lightbox?.mediaId)
+  const { lightbox, setLightbox } = useChat()
+  const { download, failed } = useMediaDownload(lightbox?.roomId ?? '')
+  const mediaOptions = { encryption: lightbox?.encryption, mimeType: lightbox?.mime }
+  const { url, loading } = useMediaUrl(lightbox?.roomId, lightbox?.mediaId, mediaOptions)
 
   useEffect(() => {
     if (!lightbox) return
@@ -462,10 +550,7 @@ function LightboxOverlay() {
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => void downloadMedia(
-              () => client.fetchMedia(identity.generation, lightbox.roomId, lightbox.mediaId, new AbortController().signal),
-              lightbox.name || 'media',
-            )}
+            onClick={() => void download(lightbox.mediaId, lightbox.name || 'media', mediaOptions)}
           >
             <Download size={14} /> 下载
           </Button>
@@ -474,10 +559,13 @@ function LightboxOverlay() {
           </Button>
         </div>
       </div>
+      {failed === lightbox.mediaId && (
+        <p role="alert" className="mb-2 text-sm text-white">媒体下载失败，请重试。</p>
+      )}
       <div className="flex max-h-[82dvh] max-w-[92vw] items-center justify-center">
         {!url ? (
-          <div className="inline-flex items-center gap-2 text-sm font-bold text-white/80">
-            <Loader2 size={16} className="animate-spin" /> {loading ? '正在加载媒体…' : '无法加载媒体'}
+          <div role="status" className="inline-flex items-center gap-2 text-sm font-bold text-white/80">
+            {loading ? <><Loader2 size={16} className="animate-spin" /> 正在加载媒体…</> : '无法加载媒体'}
           </div>
         ) : lightbox.kind === 'image' ? (
           <img src={url} alt={lightbox.name} className="max-h-[82dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl" />
@@ -517,41 +605,53 @@ function EmptyRoom() {
 }
 
 function Shell() {
-  const { active, status, issue, infoOpen, retry, workspace, lightbox } = useChat()
+  const { active, status, issue, sendIssue, infoOpen, setInfoOpen, retry, workspace, lightbox, nav, contactSelection } = useChat()
+  const showChat = nav === 'chats' && Boolean(active)
+  const showContacts = nav === 'contacts'
 
   return (
-    <div className={styles.app} data-room-open={Boolean(active)}>
-      <Rail />
-      <div className={styles.sidebarSlot}>
-        <Sidebar />
+    <div className={styles.app} data-detail-open={showChat || (showContacts && Boolean(contactSelection))}>
+      <CallOverlay />
+      <div className={styles.workArea}>
+        <Rail />
+        <div className={styles.sidebarSlot}>
+          <Sidebar />
+        </div>
+
+        <main className={styles.main}>
+          {showChat && status.state === 'offline' && (
+            <div className={styles.banner}>
+              <i aria-hidden="true" /> 潮汐暂时退去 · 缓存仍可阅读，消息会排队等待发送
+            </div>
+          )}
+
+          {showContacts ? <ContactView /> : showChat && active ? (
+            <>
+              <ChatHeader />
+              {issue && (
+                <div className={styles.notice} role="status">
+                  <TriangleAlert size={16} aria-hidden="true" />
+                  <span>{issue}</span>
+                  <Button size="sm" variant="secondary" onClick={retry}>重试同步</Button>
+                </div>
+              )}
+              {sendIssue && sendIssue !== issue && (
+                <div className={styles.notice} role="status">
+                  <TriangleAlert size={16} aria-hidden="true" />
+                  <span>{sendIssue}</span>
+                  <Button size="sm" variant="secondary" onClick={() => setInfoOpen(true)}>打开会话信息</Button>
+                </div>
+              )}
+              <MessageList />
+              <Composer key={active.conversation_id} />
+            </>
+          ) : (
+            <EmptyRoom />
+          )}
+        </main>
+
+        {showChat && infoOpen && <InfoPanel />}
       </div>
-
-      <main className={styles.main}>
-        {status.state === 'offline' && (
-          <div className={styles.banner}>
-            <i aria-hidden="true" /> 潮汐暂时退去 · 缓存仍可阅读，消息会排队等待发送
-          </div>
-        )}
-
-        {active ? (
-          <>
-            <ChatHeader />
-            {issue && (
-              <div className={styles.notice} role="status">
-                <TriangleAlert size={16} aria-hidden="true" />
-                <span>{issue}</span>
-                <Button size="sm" variant="secondary" onClick={retry}>重试同步</Button>
-              </div>
-            )}
-            <MessageList />
-            <Composer key={active.conversation_id} />
-          </>
-        ) : (
-          <EmptyRoom />
-        )}
-      </main>
-
-      {active && infoOpen && <InfoPanel />}
       {workspace !== 'none' && <Workspace />}
       {lightbox && <LightboxOverlay />}
     </div>
@@ -581,16 +681,19 @@ export default function App() {
   }, [])
 
   const makeSession = useCallback((auth: AuthResult): Session => {
+    let currentAuth = auth
     const refreshAccess = async (signal: AbortSignal) => {
       try {
-        const next = await rotateAuth(auth, signal)
+        const next = await rotateAuth(currentAuth, signal)
+        currentAuth = next
         setSession((current) => {
           if (!current || current.kind !== 'account' || current.auth?.account !== next.account ||
               current.auth?.device !== next.device) {
             return current
           }
           current.client.setAccessToken(next.access_token)
-          return { ...current, auth: next, identity: identityFromAuth(next) }
+          return { ...current, auth: next,
+            identity: current.identity.generation === next.generation ? current.identity : identityFromAuth(next) }
         })
         return next.access_token
       } catch (error) {
@@ -628,6 +731,7 @@ export default function App() {
         try {
           auth = await rotateAuth(saved, controller.signal)
         } catch (error) {
+          if (controller.signal.aborted) return
           if (sessionEnded(error)) {
             clearSavedAuth(saved)
             setIssue(explain(error))
@@ -636,10 +740,14 @@ export default function App() {
           }
         }
       }
-      if (!controller.signal.aborted) setSession(makeSession(auth))
-      setBooting(false)
+      if (!controller.signal.aborted) {
+        setSession(makeSession(auth))
+        setBooting(false)
+      }
     }
-    void restore()
+    queueMicrotask(() => {
+      if (!controller.signal.aborted) void restore()
+    })
     return () => controller.abort()
   }, [makeSession])
 
@@ -663,7 +771,8 @@ export default function App() {
   }
 
   return (
-    <ChatProvider client={session.client} identity={session.identity}
+    <ChatProvider key={`${session.identity.generation}/${session.identity.device}`}
+      client={session.client} identity={session.identity}
       disconnect={disconnect} onLogout={onLogout}>
       <Shell />
     </ChatProvider>

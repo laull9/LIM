@@ -3,9 +3,10 @@
 ## 总进度
 
 - [x] 完成首版嵌入式聊天 demo
-- [ ] 发布独立 `lim-server`
-- [ ] 交付 MLS 加密聊天
-- [ ] 完成发布验证
+- [x] 发布独立 `lim-server`（含优化、WebSocket `lim.v1` 与 256 连接基准）
+- [x] 交付 MLS 加密聊天与加密附件（服务端 Delivery Service + Web `ts-mls@1.6.4`）
+- [x] 交付完整通讯录、语音消息增强与 WebRTC 1v1 语音通话（F1 / F2 / F3）
+- [ ] 完成发布验证（Linux cgroup 压测、跨实现 MLS 互操作与第三方安全审查）
 
 ## 小进度
 
@@ -26,15 +27,21 @@
 - [x] 验证 SQLite 备份和 PostgreSQL 转储的恢复代次切换、令牌轮换与历史保留。
 - [x] 修复 Cinatra 连接关闭循环触发的 `read http header error: Bad file descriptor`。
 - [x] 支持新账号默认「与自己对话」与「系统消息」、持久化联系人及分块媒体上传／Range 下载（双库 v3 schema）。
-- [ ] 实现鉴权后的 WebSocket 会话通知，验证重连与慢连接回收。
-- [ ] 选定 MLS 实现，验证真实客户端、密钥轮换、撤销和离线恢复。
+- [x] 实现鉴权后的 WebSocket 会话通知（`lim.v1`），验证重连、撤销断连与慢连接回收。
+- [x] 选定 MLS 实现（`ts-mls@1.6.4`），实现服务端身份/KeyPackage/Welcome/Commit 与客户端密钥轮换、撤销冻结和离线恢复。
 - [x] 验证 Linux xmake CI 的 Debug 和 Release 矩阵。
-- [ ] 实测 256 在线连接下的内存和延迟预算。
+- [x] 实测 macOS arm64 256 在线 WebSocket 连接下的内存（21.1–24.1 MiB RSS）和延迟（P99 4.37–4.41 ms）；Linux 512 MiB cgroup 压测留待发布验证。
 
 ### Web 客户端
 
 - [x] 按潮汐主题重做界面：导轨、会话目录、消息区、输入器、信息面板与涨潮／退潮外观。
-- [x] 界面全部对接真实 `conversation.list`、事件补齐、长轮询与待发队列，删除旧聊天页实现。
+- [x] 界面全部对接真实 `conversation.list`、二进制事件页、WebSocket `lim.v1`、长轮询降级与待发队列。
 - [x] 用两个标签页接入 Alice／Bob 设备，验证双向实时收发与窄屏布局。
 - [x] 完善联系人、与自己对话、系统消息、真实语音录制、照片／视频／文件收发、引用回复、表态、投票、代码与位置卡片。
-- [ ] 浏览器端实现 MLS 状态持久化与密文收发。
+- [x] 浏览器端实现 MLS 状态持久化、密文收发、三种身份信任状态核验与 AES-256-GCM 加密附件。
+
+### 语音消息、语音通话与通讯录（见 `docs/voice-and-contacts.md`）
+
+- [x] 升级通讯录：好友申请流、备注名／分组／星标、拉黑与私聊／通话拦截、前端联系人名片页（Schema v5）。
+- [x] 增强语音消息：试听与取消、60s 上限、倍速／已听红点／自动连播、端侧解码兜底及 MLS 加密语音附件。
+- [x] 实现 WebRTC 1v1 语音通话：WS `call.*` 临时信令、多设备停振、`GET /v1/rtc/ice-servers`、悬浮通话条与 `call_record` 记录。

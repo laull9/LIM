@@ -40,8 +40,11 @@ class Database {
     virtual void begin(TransactionMode mode) = 0;
     virtual void script(const char* sql) = 0;
     virtual void rollback() noexcept = 0;
-    virtual std::unique_ptr<Rows> query(const char* sql,
-                                        std::initializer_list<Parameter> parameters) = 0;
+    virtual std::unique_ptr<Rows> query(const char* sql, std::span<const Parameter> parameters) = 0;
+
+    std::unique_ptr<Rows> query(const char* sql, std::initializer_list<Parameter> parameters) {
+        return query(sql, std::span<const Parameter>(parameters));
+    }
 
     void exec(const char* sql, std::initializer_list<Parameter> parameters = {}) {
         auto rows = query(sql, parameters);

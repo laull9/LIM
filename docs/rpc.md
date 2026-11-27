@@ -45,20 +45,28 @@ SQLite 路径以配置文件所在目录为基准。PostgreSQL 改用 `{"backend
 | `account.login` | 公共 | `username`、`password`、`device_id`、`device_name`；复用现有设备或登记新设备 |
 | `account.refresh` | 公共 | `refresh_token`；原子轮换访问和刷新令牌，旧刷新令牌立即失效 |
 | `account.logout` | 账号访问令牌 | 无；吊销当前登录会话 |
-| `account.search` | 设备 | `query`，用户名前缀搜索，最多 20 个账号 |
-| `conversation.start` | 设备 | `account_ids` 和可选群 `title`；一个目标创建去重私聊，多个目标创建小群，成员按账号授权 |
+| `account.search` | 设备 | `query`，用户名前缀与昵称搜索（转义通配符），最多 20 个账号 |
+| `contact.list` | 设备 | 返回联系人列表（含 `remark`、`group_tag`、`starred`、`updated_at`） |
+| `contact.add` / `contact.remove` | 设备 | `account_id`，直接添加或删除联系人（向后兼容） |
+| `contact.update` | 设备 | `account_id` 及可选 `remark`、`group_tag`、`starred`；更新联系人元数据 |
+| `contact.request.send` | 设备 | `account_id`、可选 `note`；发送好友申请（交叉申请自动通过），被拉黑时拒绝 |
+| `contact.request.list` | 设备 | 返回 `incoming` 与 `outgoing` 好友申请列表 |
+| `contact.request.respond` | 设备 | `request_id`、`action`（`accept` \| `reject`）；通过时双向写入联系人 |
+| `contact.block` / `contact.unblock` / `contact.blocks` | 设备 | 拉黑/解除拉黑/查看黑名单；拉黑同步取消双方待处理申请并拦截私聊、发消息与语音通话 |
+| `account.prefs.get` / `account.prefs.set` | 设备 | 读取/设置 `direct_policy`（`everyone` \| `contacts_only`）与 `call_policy`（`everyone` \| `contacts_only` \| `nobody`） |
+| `conversation.start` | 设备 | `account_ids` 和可选群 `title`；创建去重 `host` 私聊或小群（受拉黑与 `direct_policy` 约束）；创建 `mls` 加密会话请用 `POST /v1/conversations` |
 | `device.list` | 设备 | 无；列出当前账号的设备名称、时间和撤销状态 |
-| `device.remove` | 设备 | `device_id`；撤销当前账号的一台设备及其登录会话，不删除账号级成员 |
+| `device.remove` | 设备 | `device_id`；撤销当前账号的一台设备及其登录会话，并冻结该设备参与的 MLS 会话（`rekey_required`） |
 | `session.info` | 设备 | 无，返回 `generation`、`account`、`device`；账号会话另返回用户名和昵称 |
 | `conversation.create` | 操作员 | `conversation_id`、`profile: "host"`，兼容旧宿主集成 |
 | `conversation.set_member` | 操作员 | `conversation_id`、`device_id`、布尔值 `active`，兼容旧设备级成员 |
-| `conversation.list` | 设备 | 可选会话 UUID `after`，逐页返回成员可读下界、会话高水位和 `next_after`；账号会话另返回 `kind`、`title`、`members` |
-| `message.send` | 设备 | `conversation_id`、`client_message_id`、`content_type`、正文 |
-| `conversation.events` | 设备 | `conversation_id`、排除下界 `after`、可选固定上界 `up_to`；事件包含 `account_id`、`username`、`display_name` |
+| `conversation.list` | 设备 | 可选会话 UUID `after`，逐页返回成员可读下界、会话高水位、模式（`host`/`mls`）、MLS 元数据（`group_instance_id`/`epoch`/`rekey_required`）及成员列表 |
+| `message.send` | 设备 | `conversation_id`、`client_message_id`、`content_type`、正文（受双向黑名单约束） |
+| `conversation.events` | 设备 | `conversation_id`、排除下界 `after`、可选固定上界 `up_to`；事件包含 `account_id`、`username`、`display_name`、`type`、`profile`、`created_at` 及 MLS 字段 |
 | `conversation.expire` | 操作员 | `conversation_id`、`through`，清理截至该序号的正文并保留幂等键 |
-| `device.revoke` | 操作员 | `device_id`，撤销静态设备并移除其设备级成员资格 |
+| `device.revoke` | 操作员 | `device_id`，撤销设备、移除设备级成员资格并冻结其参与的 MLS 会话 |
 
-`account.register` 和登录成功返回 `generation`、`account`、`device`、`username`、`display_name`、`access_token`、`refresh_token` 以及两个 Unix 秒级过期时间。用户名规范化为 3–24 位 `[a-z0-9_]`，密码 8–128 字节，昵称 1–48 字节有效 UTF-8。密码哈希使用 OpenSSL `EVP_PBE_scrypt`，参数 `N=32768,r=8,p=1,maxmem=64MiB`，随机 16 字节盐和 32 字节输出。E2EE 仍未实现，所有会话均为 `host`，服务端可读取正文。
+`account.register` 和 `account.login` 的密码哈希与校验运行在独立双线程 `scrypt` CPU 池（`N=32768,r=8,p=1,maxmem=64MiB`，16 字节盐与 32 字节输出），禁止放入 JSON-RPC 批处理（否则返回 `-32600`），未知账号同样执行校验以消除计时侧信道。注册在单事务内原子创建账号、设备与登录会话。MLS 端到端加密路由、二进制收发、媒体上传/Range 下载与 WebSocket 推送见 [LIM v1 协议](protocol.md)。
 
 ```json
 {"jsonrpc":"2.0","id":"send-1","method":"message.send","params":{

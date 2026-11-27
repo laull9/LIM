@@ -2,7 +2,7 @@
 
 ## 实际进度与下一切片
 
-首版 `lim_demo` 已提供本地双向收发，在 SQLite 和 PostgreSQL 上持久化宿主可读会话。共享契约测试覆盖顺序、幂等、回滚、分页和设备授权竞态。独立服务使用静态设备令牌认证，支持 JSON-RPC 会话管理、二进制 HTTP 收发和按游标长轮询。WebSocket 推送、MLS 客户端和完整资源基准仍待实现。
+首版 `lim_demo`、独立 `lim-server`（JSON-RPC 2.0、二进制 HTTP、事件驱动长轮询、鉴权 WebSocket `lim.v1`、MLS Delivery Service & Key Directory、分块媒体与 Range、F1 通讯录与防骚扰、F3 WebRTC 1v1 语音通话信令）以及完整 Web 客户端（潮汐 UI、`ts-mls@1.6.4` 真实 RFC 9420 加密聊天、AES-256-GCM 加密附件、语音消息增强、通讯录名片与 WebRTC 通话引擎）均已落地并通过双库 Debug/Release/ASan+UBSan 与前端测试。macOS arm64 上已完成 256 在线 WebSocket 连接 Release 压测（SQLite P99 4.37 ms / RSS 24.1 MiB，PostgreSQL P99 4.41 ms / RSS 21.1 MiB）。后续发布验收聚焦 Linux 2 vCPU / 512 MiB cgroup 实测、跨实现 MLS 互操作与独立安全审查。
 
 | 顺序 | 可使用的交付 | 验收 |
 | --- | --- | --- |

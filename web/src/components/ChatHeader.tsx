@@ -1,21 +1,22 @@
 import { ArrowLeft, Bell, Bookmark, Info, RefreshCw, RotateCcw, Search, Users, X } from 'lucide-react'
+import { CallButton } from './CallOverlay'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import { useChat } from '../chat/chat-context'
-import { avatarInitials, roomColor, roomSubtitle, roomTitle } from '../chat/naming'
+import { avatarInitials, PROFILE_LABEL, roomColor, roomSubtitle, roomTitle } from '../chat/naming'
 
 const LABEL = { online: '已连接', offline: '离线缓存', loading: '同步中', blocked: '同步暂停' } as const
 
 /** 会话头部：专属头像、标题、会话内搜索、同步状态与信息面板开关。 */
 export function ChatHeader() {
   const {
-    active, identity, status, closeRoom, refresh, infoOpen, setInfoOpen, retry,
-    chatSearchOpen, setChatSearchOpen, chatSearch, setChatSearch, projected,
+    active, identity, status, realtime, closeRoom, refresh, infoOpen, setInfoOpen, retry,
+    chatSearchOpen, setChatSearchOpen, chatSearch, setChatSearch, projected, remarks,
   } = useChat()
   if (!active) return null
   const id = active.conversation_id
-  const title = roomTitle(active, identity.account)
+  const title = roomTitle(active, identity.account, remarks)
   const bg = roomColor(id, active.kind)
 
   const matchCount = chatSearch.trim()
@@ -55,7 +56,7 @@ export function ChatHeader() {
             )}
           </div>
           <div className="mt-0.5 truncate text-xs font-semibold text-muted-foreground">
-            {roomSubtitle(active, identity.account)} · #{active.last_seq}
+            {PROFILE_LABEL[active.profile]} · {roomSubtitle(active, identity.account)}
           </div>
         </div>
 
@@ -69,10 +70,11 @@ export function ChatHeader() {
             style={{ background: status.state === 'online' ? 'var(--kelp)' : status.state === 'blocked' ? 'var(--coral)' : 'var(--amber)' }}
             aria-hidden="true"
           />
-          {LABEL[status.state]}
+          {status.state === 'online' ? (realtime ? '实时推送' : '轮询同步') : LABEL[status.state]}
         </span>
 
-        <div className="flex items-center gap-0.5">
+        <div className="relative flex items-center gap-0.5">
+          <CallButton conversation={active} />
           <Tooltip>
             <TooltipTrigger asChild>
               <Button variant="ghost" size="icon"
@@ -99,7 +101,7 @@ export function ChatHeader() {
           <Tooltip>
             <TooltipTrigger asChild>
               <Button variant="ghost" size="icon" onClick={refresh} aria-label="刷新会话目录"
-                className="text-muted-foreground hover:text-foreground">
+                className="hidden text-muted-foreground hover:text-foreground sm:inline-flex">
                 <RefreshCw className="size-[18px]" />
               </Button>
             </TooltipTrigger>

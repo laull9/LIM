@@ -1,11 +1,13 @@
 module;
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -13,6 +15,7 @@ module;
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <LJson.hpp>
@@ -33,12 +36,28 @@ struct Device {
     Digest token_digest;
 };
 
+struct RateLimits {
+    unsigned int auth = 16;
+    unsigned int writes = 512;
+    unsigned int claims = 32;
+};
+
+struct RtcConfig {
+    std::vector<std::string> stun_urls;
+    std::vector<std::string> turn_urls;
+    std::string turn_shared_secret;
+    Sequence turn_ttl_seconds = 600;
+};
+
 struct Config {
     StorageOptions storage;
     Id generation;
     std::uint16_t port = 7400;
     Digest operator_digest;
     std::vector<Device> devices;
+    std::vector<std::string> allowed_origins;
+    RateLimits rate_limit;
+    RtcConfig rtc;
 };
 
 struct Principal {
@@ -48,12 +67,16 @@ struct Principal {
     std::string username;
     std::string display_name;
     bool account_session = false;
+    std::optional<Sequence> access_expires;
 };
 
 [[nodiscard]] std::optional<Json> parse_json(std::string_view input);
+[[nodiscard]] std::optional<Sequence> json_integer(const Json& value);
 [[nodiscard]] std::optional<Id> parse_id(std::string_view input);
 [[nodiscard]] std::string encode_id(Id id);
 [[nodiscard]] Config load_config(const std::filesystem::path& path);
+[[nodiscard]] Result<Principal> authenticate_device(Store& store, const Config& config,
+                                                    std::string_view token, Id generation);
 [[nodiscard]] Principal authenticate(const Config& config, std::string_view token);
 [[nodiscard]] Principal authenticate(Store& store, const Config& config, std::string_view token);
 
@@ -116,6 +139,53 @@ Digest digest_field(const Json& object, const char* key) {
     throw std::runtime_error(std::string("invalid token SHA-256 in ") + key);
 }
 
+std::vector<std::string> rtc_urls(const Json& rtc, const char* key, std::string_view scheme,
+                                  std::string_view secure_scheme) {
+    if (!rtc.contains(key)) {
+        return {};
+    }
+    const auto urls = rtc[key];
+    if (!urls.is_array()) {
+        throw std::runtime_error(std::string("expected URL array in rtc.") + key);
+    }
+    std::vector<std::string> result;
+    for (std::size_t index = 0; index < urls.json_size(); ++index) {
+        const auto item = urls[index];
+        if (!item.is_string()) {
+            throw std::runtime_error(std::string("expected URL string in rtc.") + key);
+        }
+        auto url = item.as_string();
+        const auto colon = url.find(':');
+        if (colon == url.npos || colon + 1 == url.size() ||
+            (url.substr(0, colon) != scheme && url.substr(0, colon) != secure_scheme) ||
+            std::ranges::any_of(url, [](unsigned char c) { return c <= ' ' || c == 127; })) {
+            throw std::runtime_error(std::string("invalid URL in rtc.") + key);
+        }
+        result.push_back(std::move(url));
+    }
+    return result;
+}
+
+RtcConfig rtc_config(const Json& rtc) {
+    if (!rtc.is_object()) {
+        throw std::runtime_error("rtc must be an object");
+    }
+    RtcConfig result;
+    result.stun_urls = rtc_urls(rtc, "stun_urls", "stun", "stuns");
+    result.turn_urls = rtc_urls(rtc, "turn_urls", "turn", "turns");
+    if (rtc.contains("turn_shared_secret")) {
+        result.turn_shared_secret = string_field(rtc, "turn_shared_secret");
+    }
+    if (rtc.contains("turn_ttl_seconds")) {
+        const auto ttl = json_integer(rtc["turn_ttl_seconds"]);
+        if (!ttl || *ttl <= 0 || *ttl > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::runtime_error("rtc.turn_ttl_seconds must be a positive 32-bit integer");
+        }
+        result.turn_ttl_seconds = *ttl;
+    }
+    return result;
+}
+
 struct FreeJson {
     void operator()(yyjson_doc* doc) const noexcept { yyjson_doc_free(doc); }
 };
@@ -152,6 +222,17 @@ std::optional<Json> parse_json(std::string_view input) {
         return std::nullopt;
     }
     return Json(parsed.get());
+}
+
+std::optional<Sequence> json_integer(const Json& value) {
+    if (!value.is_number()) {
+        return std::nullopt;
+    }
+    const auto raw = value.dump();
+    Sequence result = 0;
+    const auto* end = raw.data() + raw.size();
+    const auto [next, ec] = std::from_chars(raw.data(), end, result);
+    return ec == std::errc{} && next == end && result >= 0 ? std::optional(result) : std::nullopt;
 }
 
 std::optional<Id> parse_id(std::string_view input) {
@@ -208,9 +289,50 @@ Config load_config(const std::filesystem::path& path) {
     config.operator_digest = digest_field(doc, "operator_token_sha256");
 
     if (doc.contains("port")) {
-        config.port = doc["port"].get_as<std::uint16_t>();
+        const auto port = json_integer(doc["port"]);
+        if (!port || *port > 65535) {
+            throw std::runtime_error("port must be an integer in [0, 65535]");
+        }
+        config.port = static_cast<std::uint16_t>(*port);
     }
 
+    if (doc.contains("allowed_origins")) {
+        const auto origins = doc["allowed_origins"];
+        if (!origins.is_array() || origins.json_size() > 32) {
+            throw std::runtime_error("allowed_origins must contain at most 32 origins");
+        }
+        for (std::size_t index = 0; index < origins.json_size(); ++index) {
+            const auto origin = origins[index].as_string();
+            if ((!origin.starts_with("http://") && !origin.starts_with("https://")) ||
+                origin.find_first_of("/?#@ \t\r\n", origin.find("://") + 3) != origin.npos ||
+                origin.ends_with("://")) {
+                throw std::runtime_error("invalid allowed_origins entry");
+            }
+            config.allowed_origins.push_back(origin);
+        }
+    }
+    if (doc.contains("rate_limit")) {
+        const auto limits = doc["rate_limit"];
+        if (!limits.is_object()) {
+            throw std::runtime_error("rate_limit must be an object");
+        }
+        const auto load_limit = [&](const char* key, unsigned int& target) {
+            if (limits.contains(key)) {
+                const auto value = json_integer(limits[key]);
+                if (!value || *value == 0 || *value > 100000) {
+                    throw std::runtime_error("rate_limit values must be integers in [1, 100000]");
+                }
+                target = static_cast<unsigned int>(*value);
+            }
+        };
+        load_limit("auth", config.rate_limit.auth);
+        load_limit("writes", config.rate_limit.writes);
+        load_limit("claims", config.rate_limit.claims);
+    }
+
+    if (doc.contains("rtc")) {
+        config.rtc = rtc_config(doc["rtc"]);
+    }
     if (!doc.contains("storage")) {
         throw std::runtime_error("missing config storage object");
     }
@@ -292,9 +414,36 @@ Principal authenticate(Store& store, const Config& config, std::string_view toke
     }
     principal.session = context->session;
     principal.login = context->login;
+    principal.access_expires = context->access_expires;
     principal.username = context->username;
     principal.display_name = context->display_name;
     principal.account_session = true;
+    return principal;
+}
+
+Result<Principal> authenticate_device(Store& store, const Config& config, std::string_view token,
+                                      Id generation) {
+    auto principal = authenticate(config, token);
+    if (!principal.session) {
+        const auto digest = secret_digest(token);
+        if (!digest || principal.is_operator) {
+            return std::unexpected(Failure{Error::Unauthenticated, std::nullopt});
+        }
+        const auto context = store.access_session(*digest, current_time());
+        if (!context) {
+            return std::unexpected(context.error());
+        }
+        principal.session = context->session;
+        principal.login = context->login;
+        principal.access_expires = context->access_expires;
+        principal.account_session = true;
+    }
+    if (principal.session->generation != generation) {
+        return std::unexpected(Failure{Error::RecoveryRequired, std::nullopt});
+    }
+    if (const auto checked = store.check_session(*principal.session); !checked) {
+        return std::unexpected(checked.error());
+    }
     return principal;
 }
 

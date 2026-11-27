@@ -5,6 +5,48 @@ const sequence = z.string().regex(/^(0|[1-9][0-9]{0,18})$/)
   .refine((value) => value.length < 19 || value <= '9223372036854775807')
 const token = z.string().regex(/^[0-9a-f]{64}$/)
 const account = z.object({ account: uuid, username: z.string(), display_name: z.string() })
+const contactEntry = account.extend({
+  remark: z.string().optional(),
+  group_tag: z.string().optional(),
+  starred: z.boolean().optional(),
+  updated_at: z.number().int().nonnegative().optional(),
+})
+const contactRequest = z.object({
+  request_id: uuid,
+  from_account: uuid, from_username: z.string(), from_display_name: z.string(),
+  to_account: uuid, to_username: z.string(), to_display_name: z.string(),
+  note: z.string(),
+  status: z.enum(['pending', 'accepted', 'rejected', 'canceled']),
+  created_at: z.number().int().nonnegative(),
+  updated_at: z.number().int().nonnegative(),
+})
+const requestReply = z.object({ request: contactRequest, contact: contactEntry.optional() })
+const accountPrefs = z.object({
+  direct_policy: z.enum(['everyone', 'contacts_only']),
+  call_policy: z.enum(['everyone', 'contacts_only', 'nobody']),
+})
+const iceConfig = z.object({
+  ice_servers: z.array(z.object({
+    urls: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]),
+    username: z.string().optional(),
+    credential: z.string().optional(),
+  })),
+  ttl_seconds: z.number().int().nonnegative(),
+})
+const ok = z.object({ ok: z.literal(true) })
+export const CONTACT_TEXT_LIMITS = { remark: 48, group_tag: 32, note: 160 } as const
+export const utf8Length = (value: string) => new TextEncoder().encode(value).length
+const contactText = (limit: number) => z.string().refine((value) =>
+  utf8Length(value) <= limit && !value.includes('\0') && !/[\uD800-\uDFFF]/u.test(value))
+const contactPatch = contactEntry.pick({ starred: true }).extend({
+  remark: contactText(CONTACT_TEXT_LIMITS.remark).optional(),
+  group_tag: contactText(CONTACT_TEXT_LIMITS.group_tag).optional(),
+})
+export type ContactEntry = z.infer<typeof contactEntry>
+export type ContactRequest = z.infer<typeof contactRequest>
+export type ContactPatch = z.infer<typeof contactPatch>
+export type AccountPrefs = z.infer<typeof accountPrefs>
+
 const sessionInfo = z.object({
   generation: uuid,
   account: uuid,
@@ -16,12 +58,19 @@ const conversation = z.object({
   conversation_id: uuid,
   after: sequence,
   last_seq: sequence,
-  profile: z.literal('host'),
+  profile: z.enum(['host', 'mls']),
+  group_instance_id: uuid.optional(),
+  epoch: sequence.optional(),
+  rekey_required: z.boolean().optional(),
   kind: z.enum(['direct', 'group', 'self', 'system']).optional(),
   title: z.string().optional(),
   members: z.array(account).optional(),
-}).refine(({ after, last_seq }) => BigInt(after) <= BigInt(last_seq))
+}).refine(({ after, last_seq, profile, group_instance_id, epoch }) =>
+  BigInt(after) <= BigInt(last_seq) && (profile === 'host' || (group_instance_id !== undefined && epoch !== undefined)))
 const contentType = z.enum(['text/plain', 'application/json', 'application/octet-stream'])
+// Account adds, account removals, explicit device removals, and Welcome recipients.
+export const commitIntent = z.tuple([z.array(uuid), z.array(uuid), z.array(uuid), z.array(uuid)])
+export type CommitIntent = z.infer<typeof commitIntent>
 const event = z.object({
   seq: sequence,
   device_id: uuid,
@@ -32,6 +81,86 @@ const event = z.object({
   username: z.string().optional(),
   display_name: z.string().optional(),
 })
+const eventHeader = z.object({
+  v: z.literal(1),
+  type: z.enum(['event.message', 'event.mls_commit']),
+  recovery_generation: uuid,
+  conversation_id: uuid,
+  conversation_seq: sequence,
+  device_id: uuid,
+  account_id: uuid,
+  username: z.string().optional(),
+  display_name: z.string().optional(),
+  client_message_id: uuid,
+  profile: z.enum(['host', 'mls']),
+  content_type: z.union([contentType, z.literal('mls')]),
+  group_instance_id: uuid.optional(),
+  epoch: sequence.optional(),
+  commit_intent: commitIntent.optional(),
+  created_at: z.number().int().nonnegative().optional(),
+}).refine((header) => header.conversation_seq !== '0'
+  && (header.commit_intent === undefined || header.type === 'event.mls_commit') && (header.profile === 'mls'
+  ? header.content_type === 'mls' && header.group_instance_id !== undefined && header.epoch !== undefined
+  : header.type === 'event.message' && header.content_type !== 'mls'
+    && header.group_instance_id === undefined && header.epoch === undefined))
+
+const identityDevice = z.object({
+  device_id: uuid, signing_pub_base64: z.base64(), cert_base64: z.base64(),
+  version: z.number().int().positive(), expires_at: z.number().int(), revoked: z.boolean(),
+})
+const identityDirectory = z.object({
+  account_id: uuid, identity_pub_base64: z.base64(), devices: z.array(identityDevice),
+})
+const claimedPackages = z.object({
+  packages: z.array(z.object({
+    id: uuid, account_id: uuid, device_id: uuid, cipher_suite: z.number().int(),
+    package_base64: z.base64(),
+  })),
+})
+const welcome = z.object({
+  epoch: sequence, join_seq: sequence, group_instance_id: uuid, welcome_base64: z.base64(),
+})
+const binaryReceipt = z.object({
+  v: z.literal(1), type: z.literal('message.accepted'), request_id: uuid,
+  recovery_generation: uuid, conversation_id: uuid, conversation_seq: sequence,
+  replayed: z.boolean(),
+})
+
+export type EventHeader = z.infer<typeof eventHeader>
+export type BinaryEvent = { header: EventHeader; payload: Uint8Array<ArrayBuffer> }
+export type IdentityDirectory = z.infer<typeof identityDirectory>
+export type PublishedIdentity = Omit<z.infer<typeof identityDevice>, 'device_id' | 'revoked'> & {
+  identity_pub_base64: string
+}
+export interface WelcomeDelivery { device_id: string; welcome_base64: string }
+export interface ConversationRequest {
+  client_create_key: string
+  profile: Conversation['profile']
+  account_ids: string[]
+  title?: string
+  group_instance_id?: string
+  welcomes?: WelcomeDelivery[]
+}
+export interface CommitRequest {
+  client_message_id: string
+  group_instance_id: string
+  expected_epoch: string
+  commit_base64: string
+  add_account_ids?: string[]
+  remove_account_ids?: string[]
+  remove_device_ids?: string[]
+  welcomes?: WelcomeDelivery[]
+}
+export type SendRecord = {
+  v: 1
+  type: 'message.send'
+  request_id: string
+  recovery_generation: string
+  conversation_id: string
+  client_message_id: string
+} & ({ profile: 'host'; content_type: SendContentType }
+  | { profile: 'mls'; content_type: 'mls'; group_instance_id: string; epoch: string })
+
 const eventPage = z.object({ events: z.array(event), up_to: sequence, next_after: sequence })
 const receipt = z.object({ seq: sequence, replayed: z.boolean() })
 const directoryPage = z.object({ conversations: z.array(conversation), next_after: uuid.nullable() })
@@ -70,6 +199,7 @@ const errorDetail = z.object({
   message: z.string(),
   data: z.object({ name: z.string().optional(), retryable: z.boolean().optional(), sequence: sequence.optional() }).optional(),
 })
+const httpError = z.object({ code: z.string().min(1), sequence: sequence.optional(), retryable: z.boolean().optional() })
 const rpcResponse = z.union([
   z.object({ jsonrpc: z.literal('2.0'), id: uuid, result: z.unknown() }),
   z.object({ jsonrpc: z.literal('2.0'), id: uuid.nullable(), error: errorDetail }),
@@ -99,9 +229,22 @@ export type AccountCredentials = {
 export type RegisterCredentials = AccountCredentials & { display_name: string }
 
 export const MAX_MEDIA_BYTES = 20 * 1024 * 1024
+const MEDIA_DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024
 const SINGLE_UPLOAD_MAX_BYTES = 384 * 1024
 
+const rpcErrorKinds: Partial<Record<number, string>> = {
+  [-32001]: 'unauthenticated',
+  [-32600]: 'invalid_argument',
+  [-32601]: 'unsupported_rpc',
+  [-32602]: 'invalid_argument',
+  [-32013]: 'payload_too_large',
+  [-32029]: 'overloaded',
+  [-32053]: 'temporarily_unavailable',
+}
+
 const errors: Record<string, string> = {
+  invalid_argument: '输入有误或超过长度限制。',
+  unsupported_rpc: '当前服务版本尚未提供此功能。',
   unauthenticated: '登录状态或设备令牌无效，请重新登录。',
   device_revoked: '此设备已被撤销。',
   username_taken: '这个用户名已被使用，请换一个。',
@@ -112,8 +255,22 @@ const errors: Record<string, string> = {
   idempotency_expired: '这条消息的原始发送记录已过期。',
   idempotency_conflict: '此消息与服务端已有的发送记录冲突。',
   overloaded: '服务繁忙，正在重试。',
+  rate_limited: '操作过于频繁，请稍后重试。',
   temporarily_unavailable: '服务暂时不可用，正在重试。',
   network: '连接已中断，正在重试。',
+  unsupported_endpoint: '当前服务尚未提供此接口。',
+  epoch_conflict: '会话密钥已更新，正在同步新密钥。',
+  rekey_required: '有设备失效，会话已冻结。请在会话信息中移除失效设备并换钥。',
+  identity_changed: '联系人身份发生变化。请在会话信息中带外比对安全码并重新核验。',
+  mls_identity_rekey_required: '群内仍有设备使用旧身份。需要重新授权并更新群成员后才能发送。',
+  invalid_enrollment: '授权码无效、已过期或不属于当前设备。',
+  identity_authorization_required: '这台设备需要由已有的身份登记设备授权。',
+  invalid_identity: '设备证书或 MLS 密钥包验证失败。',
+  key_packages_unavailable: '部分成员暂时没有可用的密钥包。请让对方上线后重试。',
+  mls_no_devices_to_add: '本账号没有待加入此会话的已授权设备。',
+  mls_state_unavailable: '此设备缺少连续的 MLS 状态，请从已授权设备重新加入会话。',
+  mls_invalid_event: 'MLS 事件验证失败，已暂停同步和发送。',
+  mls_attachment_requires_encryption: '请加密附件后再发送。',
   invalid_response: '服务器返回了无法识别的响应。',
 }
 
@@ -145,12 +302,12 @@ export function delay(milliseconds: number, signal: AbortSignal) {
       reject(signal.reason)
       return
     }
-    const timer = window.setTimeout(() => {
+    const timer = setTimeout(() => {
       signal.removeEventListener('abort', abort)
       resolve()
     }, milliseconds)
     function abort() {
-      window.clearTimeout(timer)
+      clearTimeout(timer)
       reject(signal.reason)
     }
     signal.addEventListener('abort', abort, { once: true })
@@ -173,14 +330,15 @@ async function request(path: string, token: string | undefined, options: Request
     throw new LimError('network', true)
   }
   if (response.ok) return response
+  const body = httpError.safeParse(await json(response).catch(() => null))
+  if (body.success) throw new LimError(body.data.code, body.data.retryable, body.data.sequence)
   if (response.status === 401) throw new LimError('unauthenticated')
+  if (response.status === 405) throw new LimError('unsupported_endpoint')
   if (response.status === 413) throw new LimError('payload_too_large')
-  if (response.status === 429 || response.status === 503) throw new LimError('overloaded', true)
+  if (response.status === 429) throw new LimError('rate_limited', true)
+  if (response.status === 503) throw new LimError('overloaded', true)
   if (response.status >= 500) throw new LimError('temporarily_unavailable', true)
-  const body = z.object({ code: z.string(), sequence: sequence.optional() })
-    .safeParse(await json(response).catch(() => null))
-  if (!body.success) throw new LimError('invalid_response')
-  throw new LimError(body.data.code, false, body.data.sequence)
+  throw new LimError(response.status === 404 ? 'unsupported_endpoint' : 'invalid_response')
 }
 
 async function json(response: Response): Promise<unknown> {
@@ -217,8 +375,7 @@ async function rpc<T>(
   if ('error' in reply) {
     if (reply.id !== id && reply.id !== null) throw new LimError('invalid_response')
     const { code, data } = reply.error
-    throw new LimError(data?.name ?? (code === -32001 ? 'unauthenticated' : 'rpc_error'),
-      data?.retryable, data?.sequence)
+    throw new LimError(data?.name ?? rpcErrorKinds[code] ?? 'rpc_error', data?.retryable, data?.sequence)
   }
   if (reply.id !== id) throw new LimError('invalid_response')
   return parse(schema, reply.result)
@@ -244,6 +401,7 @@ export function refresh(refresh_token: string, signal: AbortSignal) {
 
 export class LimClient {
   #token: string
+  #refreshing?: Promise<string>
   readonly #refresh: ((signal: AbortSignal) => Promise<string>) | undefined
 
   constructor(token: string, refreshAccess?: (signal: AbortSignal) => Promise<string>) {
@@ -251,18 +409,34 @@ export class LimClient {
     this.#refresh = refreshAccess
   }
 
+  get accessToken() { return this.#token }
+
+  async refreshAccess(signal: AbortSignal, rejected = this.#token) {
+    signal.throwIfAborted()
+    if (rejected !== this.#token) return this.#token
+    if (!this.#refresh) throw new LimError('unauthenticated')
+    // One aborted HTTP request must not cancel rotation requested by other HTTP or WS consumers.
+    this.#refreshing ??= this.#refresh(AbortSignal.timeout(15_000)).then((token) => {
+      this.#token = token
+      return token
+    }).finally(() => { this.#refreshing = undefined })
+    const next = await this.#refreshing
+    signal.throwIfAborted()
+    return next
+  }
+
   setAccessToken(token: string) {
     this.#token = token
   }
 
   async #request(path: string, options: RequestInit, signal: AbortSignal, timeoutMs = 15_000) {
+    const token = this.#token
     try {
-      return await request(path, this.#token, options, signal, timeoutMs)
+      return await request(path, token, options, signal, timeoutMs)
     } catch (error) {
       if (!this.#refresh || !(error instanceof LimError) || error.kind !== 'unauthenticated') throw error
-      const token = await this.#refresh(signal)
-      this.#token = token
-      return await request(path, token, options, signal, timeoutMs)
+      const renewed = await this.refreshAccess(signal, token)
+      return await request(path, renewed, options, signal, timeoutMs)
     }
   }
 
@@ -285,15 +459,82 @@ export class LimClient {
   }
 
   listContacts(generation: string, signal: AbortSignal) {
-    return this.rpc('contact.list', { generation }, z.object({ contacts: z.array(account) }), signal)
+    return this.rpc('contact.list', { generation }, z.object({ contacts: z.array(contactEntry) }), signal)
+  }
+
+  async #optionalRpc<T>(method: string, params: object, schema: z.ZodType<T>, signal: AbortSignal) {
+    try {
+      return await this.rpc(method, params, schema, signal)
+    } catch (error) {
+      if (error instanceof LimError && error.kind === 'unsupported_rpc') return null
+      throw error
+    }
+  }
+
+  updateContact(generation: string, account_id: string, patch: ContactPatch, signal: AbortSignal) {
+    const input = contactPatch.safeParse(patch)
+    if (!input.success) throw new LimError('invalid_argument')
+    return this.rpc('contact.update', { generation, account_id, ...input.data },
+      z.object({ contact: contactEntry }), signal)
+  }
+
+  sendContactRequest(generation: string, account_id: string, note: string | undefined, signal: AbortSignal) {
+    if (!contactText(CONTACT_TEXT_LIMITS.note).optional().safeParse(note).success) {
+      throw new LimError('invalid_argument')
+    }
+    return this.rpc('contact.request.send', { generation, account_id, note },
+      requestReply.extend({ auto_accepted: z.boolean().optional() }), signal)
+  }
+
+  listContactRequests(generation: string, signal: AbortSignal) {
+    return this.#optionalRpc('contact.request.list', { generation },
+      z.object({ incoming: z.array(contactRequest), outgoing: z.array(contactRequest) }), signal)
+  }
+
+  respondContactRequest(generation: string, request_id: string, action: 'accept' | 'reject', signal: AbortSignal) {
+    return this.rpc('contact.request.respond', { generation, request_id, action }, requestReply, signal)
+  }
+
+  blockContact(generation: string, account_id: string, signal: AbortSignal) {
+    return this.rpc('contact.block', { generation, account_id }, ok, signal)
+  }
+
+  unblockContact(generation: string, account_id: string, signal: AbortSignal) {
+    return this.rpc('contact.unblock', { generation, account_id }, ok, signal)
+  }
+
+  listBlocks(generation: string, signal: AbortSignal) {
+    return this.#optionalRpc('contact.blocks', { generation }, z.object({ blocks: z.array(account) }), signal)
+  }
+
+  getAccountPrefs(generation: string, signal: AbortSignal) {
+    return this.#optionalRpc('account.prefs.get', { generation }, accountPrefs, signal)
+  }
+
+  setAccountPrefs(generation: string, patch: Partial<AccountPrefs>, signal: AbortSignal) {
+    const { direct_policy, call_policy } = patch
+    return this.rpc('account.prefs.set', { generation, direct_policy, call_policy }, accountPrefs, signal)
   }
 
   addContact(generation: string, account_id: string, signal: AbortSignal) {
-    return this.rpc('contact.add', { generation, account_id }, z.object({ contact: account }), signal)
+    return this.rpc('contact.add', { generation, account_id }, z.object({ contact: contactEntry }), signal)
   }
 
   removeContact(generation: string, account_id: string, signal: AbortSignal) {
-    return this.rpc('contact.remove', { generation, account_id }, z.object({ ok: z.literal(true) }), signal)
+    return this.rpc('contact.remove', { generation, account_id }, ok, signal)
+  }
+
+  async iceServers(generation: string, signal: AbortSignal): Promise<RTCIceServer[]> {
+    try {
+      const response = await this.#request('/v1/rtc/ice-servers', {
+        headers: { 'LIM-Generation': generation, Accept: 'application/json' },
+      }, signal)
+      if (response.headers.get('Content-Type')?.includes('text/html')) return []
+      return parse(iceConfig, await json(response)).ice_servers
+    } catch (error) {
+      if (error instanceof LimError && ['unsupported_endpoint', 'not_found'].includes(error.kind)) return []
+      throw error
+    }
   }
 
   startConversation(generation: string, account_ids: string[], title: string | undefined, signal: AbortSignal) {
@@ -311,6 +552,11 @@ export class LimClient {
   }
 
   async conversations(generation: string, signal: AbortSignal) {
+    try {
+      return (await this.catalog(generation, signal)).conversations
+    } catch (error) {
+      if (!(error instanceof LimError) || error.kind !== 'unsupported_endpoint') throw error
+    }
     const result: Conversation[] = []
     let after: string | undefined
     do {
@@ -337,6 +583,98 @@ export class LimClient {
       throw new LimError('invalid_response')
     }
     return page
+  }
+
+  async eventsBinary(generation: string, room: string, after: string, upTo: string | undefined, signal: AbortSignal) {
+    const query = new URLSearchParams({ after_seq: after })
+    if (upTo !== undefined) query.set('up_to', upTo)
+    const response = await this.#request(`/v1/conversations/${room}/events?${query}`, {
+      headers: { 'LIM-Generation': generation, Accept: 'application/vnd.lim.events' },
+    }, signal)
+    const mime = response.headers.get('Content-Type')?.split(';')[0].trim()
+    if (mime === 'text/html' || mime === 'application/json') throw new LimError('unsupported_endpoint')
+    if (mime !== 'application/vnd.lim.events') throw new LimError('invalid_response')
+    if (response.headers.get('LIM-Generation') !== generation) throw new LimError('recovery_required')
+    const high = parse(sequence, response.headers.get('LIM-Up-To'))
+    const events = unpackEventPage(await response.arrayBuffer().catch(() => { throw new LimError('network', true) }))
+    let next = BigInt(after)
+    for (const { header } of events) {
+      next += 1n
+      if (header.recovery_generation !== generation || header.conversation_id !== room
+        || BigInt(header.conversation_seq) !== next) throw new LimError('invalid_response')
+    }
+    if ((upTo !== undefined && high !== upTo) || BigInt(high) < next
+      || (next === BigInt(after) && high !== after)) throw new LimError('invalid_response')
+    return { events, up_to: high, next_after: next.toString() }
+  }
+
+  async sendBinary(header: SendRecord, payload: Uint8Array, signal: AbortSignal) {
+    const response = await this.#request(`/v1/conversations/${header.conversation_id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/vnd.lim.record', 'LIM-Generation': header.recovery_generation },
+      body: packRecord(header, payload),
+    }, signal)
+    if (response.headers.get('Content-Type')?.includes('text/html')) throw new LimError('unsupported_endpoint')
+    const reply = parse(binaryReceipt, await json(response))
+    if (reply.recovery_generation !== header.recovery_generation
+      || reply.conversation_id !== header.conversation_id || reply.request_id !== header.request_id) {
+      throw new LimError('invalid_response')
+    }
+    return { seq: reply.conversation_seq, replayed: reply.replayed }
+  }
+
+  private async rest<T>(path: string, generation: string, schema: z.ZodType<T>, signal: AbortSignal, body?: object) {
+    const response = await this.#request(path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'LIM-Generation': generation, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }, signal)
+    if (response.headers.get('Content-Type')?.includes('text/html')) throw new LimError('unsupported_endpoint')
+    return parse(schema, await json(response))
+  }
+
+  catalog(generation: string, signal: AbortSignal) {
+    return this.rest('/v1/sync/catalog', generation,
+      z.object({ conversations: z.array(conversation) }), signal)
+  }
+
+  registerIdentity(generation: string, identity: PublishedIdentity, signal: AbortSignal) {
+    return this.rest('/v1/identity', generation, z.object({ ok: z.literal(true) }), signal, identity)
+  }
+
+  accountIdentity(generation: string, accountId: string, signal: AbortSignal) {
+    return this.rest(`/v1/accounts/${accountId}/identity`, generation, identityDirectory, signal)
+  }
+
+  uploadKeyPackages(generation: string, packages: {
+    id: string; cipher_suite: number; package_base64: string; expires_at: number
+  }[], signal: AbortSignal) {
+    return this.rest('/v1/key-packages', generation,
+      z.object({ uploaded: z.number().int().nonnegative(), available: z.number().int().nonnegative() }),
+      signal, { packages })
+  }
+
+  claimKeyPackages(generation: string, account_ids: string[], signal: AbortSignal) {
+    return this.rest('/v1/key-packages/claim', generation, claimedPackages, signal, { account_ids })
+  }
+
+  createConversation(generation: string, body: ConversationRequest, signal: AbortSignal) {
+    if (body.profile === 'mls') {
+      const { profile, client_create_key, account_ids, group_instance_id, welcomes } = body
+      return this.rest('/v1/conversations', generation, conversation, signal,
+        { profile, client_create_key, account_ids, group_instance_id, welcomes })
+    }
+    return this.rest('/v1/conversations', generation, conversation, signal, body)
+  }
+
+  commit(generation: string, room: string, body: CommitRequest, signal: AbortSignal) {
+    return this.rest(`/v1/conversations/${room}/commits`, generation, z.object({
+      seq: sequence, epoch: sequence, rekey_required: z.boolean(), replayed: z.boolean(),
+    }), signal, body)
+  }
+
+  welcomes(generation: string, room: string, signal: AbortSignal) {
+    return this.rest(`/v1/conversations/${room}/welcome`, generation, z.object({ welcomes: z.array(welcome) }), signal)
   }
 
   async wait(generation: string, room: string, after: string, signal: AbortSignal) {
@@ -436,20 +774,100 @@ export class LimClient {
   }
 
   async fetchMedia(generation: string, room: string, mediaId: string, signal: AbortSignal): Promise<Blob> {
-    const response = await this.#request(`/v1/conversations/${room}/media/${mediaId}`, {
-      method: 'GET',
-      headers: { 'LIM-Generation': generation },
-    }, signal, 60_000)
-    return await response.blob()
+    const parts: ArrayBuffer[] = []
+    let total: number | undefined
+    let type = ''
+    let offset = 0
+    do {
+      const endRequested = Math.min(offset + MEDIA_DOWNLOAD_CHUNK_BYTES, total ?? MAX_MEDIA_BYTES) - 1
+      const response = await this.#request(`/v1/conversations/${room}/media/${mediaId}`, {
+        method: 'GET',
+        headers: { 'LIM-Generation': generation, Range: `bytes=${offset}-${endRequested}` },
+      }, signal, 60_000)
+      if (offset === 0) type = response.headers.get('Content-Type') ?? ''
+      if (response.status === 200 && offset === 0) {
+        const bytes = await response.arrayBuffer()
+        if (bytes.byteLength > MAX_MEDIA_BYTES) throw new LimError('invalid_response')
+        return new Blob([bytes], { type })
+      }
+      const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') ?? '')
+      if (response.status !== 206 || !range) throw new LimError('invalid_response')
+      const start = Number(range[1])
+      const end = Number(range[2])
+      const size = Number(range[3])
+      if (start !== offset || size < 1 || size > MAX_MEDIA_BYTES || (total !== undefined && size !== total)
+        || end !== Math.min(endRequested, size - 1)) throw new LimError('invalid_response')
+      const bytes = await response.arrayBuffer()
+      if (bytes.byteLength !== end - start + 1) throw new LimError('invalid_response')
+      parts.push(bytes)
+      total = size
+      offset = end + 1
+    } while (offset < total)
+    return new Blob(parts, { type })
   }
 }
 
 export function decodeBody(item: WireEvent) {
-  const bytes = Uint8Array.from(atob(item.payload_base64), (byte) => byte.charCodeAt(0))
-  if (item.content_type === 'application/octet-stream') return `二进制消息 · ${bytes.length} 字节`
+  return decodePayload(item.content_type, fromBase64(item.payload_base64))
+}
+
+export function decodePayload(contentType: WireEvent['content_type'], bytes: Uint8Array) {
+  if (contentType === 'application/octet-stream') return `二进制消息 · ${bytes.length} 字节`
   try {
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
   } catch {
     return '此消息包含无效的 UTF-8。'
   }
+}
+
+export const fromBase64 = (value: string) => Uint8Array.from(atob(value), (byte) => byte.charCodeAt(0))
+
+export function toBase64(bytes: Uint8Array) {
+  const chunks: string[] = []
+  for (let offset = 0; offset < bytes.length; offset += 8192) {
+    chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 8192)))
+  }
+  return btoa(chunks.join(''))
+}
+
+const utf8 = new TextDecoder('utf-8', { fatal: true })
+const encoder = new TextEncoder()
+const MAX_HEADER_BYTES = 64 * 1024
+
+export function unpackEventPage(buffer: ArrayBuffer): BinaryEvent[] {
+  const view = new DataView(buffer)
+  const events: BinaryEvent[] = []
+  let offset = 0
+  while (offset < view.byteLength) {
+    if (view.byteLength - offset < 8) throw new LimError('invalid_response')
+    const recordLength = view.getUint32(offset)
+    const headerLength = view.getUint32(offset + 4)
+    const end = offset + 4 + recordLength
+    if (end > view.byteLength || headerLength === 0 || headerLength > MAX_HEADER_BYTES
+      || recordLength < 4 + headerLength) throw new LimError('invalid_response')
+    const payloadOffset = offset + 8 + headerLength
+    let value: unknown
+    try {
+      value = JSON.parse(utf8.decode(new Uint8Array(buffer, offset + 8, headerLength)))
+    } catch {
+      throw new LimError('invalid_response')
+    }
+    events.push({
+      header: parse(eventHeader, value),
+      payload: new Uint8Array(buffer, payloadOffset, end - payloadOffset),
+    })
+    offset = end
+  }
+  return events
+}
+
+export function packRecord(header: object, payload: Uint8Array): ArrayBuffer {
+  const bytes = encoder.encode(JSON.stringify(header))
+  if (bytes.length > MAX_HEADER_BYTES) throw new LimError('payload_too_large')
+  const buffer = new ArrayBuffer(4 + bytes.length + payload.length)
+  new DataView(buffer).setUint32(0, bytes.length)
+  const record = new Uint8Array(buffer)
+  record.set(bytes, 4)
+  record.set(payload, 4 + bytes.length)
+  return buffer
 }

@@ -8,8 +8,9 @@ import { Button } from './ui/button'
 import { Separator } from './ui/separator'
 import { WaveStack } from './WaveDecor'
 import { useChat } from '../chat/chat-context'
-import { downloadMedia, useMediaUrl } from '../chat/media'
-import { avatarInitials, roomColor, roomSubtitle, roomTitle } from '../chat/naming'
+import { useMediaDownload, useMediaUrl } from '../chat/media'
+import { avatarInitials, contactName, PROFILE_LABEL, roomColor, roomSubtitle, roomTitle, TRUST_LABEL } from '../chat/naming'
+import { explain } from '../chat/protocol'
 import { formatBytes, summarizeProjected } from '../chat/rich-message'
 import type { ProjectedMediaItem } from '../chat/rich-message'
 
@@ -32,7 +33,9 @@ function Row({ label, value, mono = true, title }: { label: string; value: strin
 }
 
 function MediaTile({ roomId, item, onOpen }: { roomId: string; item: ProjectedMediaItem; onOpen: () => void }) {
-  const { url, loading } = useMediaUrl(roomId, item.media.mediaId)
+  const { url, loading, error } = useMediaUrl(roomId, item.media.mediaId, {
+    encryption: item.media.encryption, mimeType: item.media.mime,
+  })
   return (
     <button
       type="button"
@@ -40,7 +43,9 @@ function MediaTile({ roomId, item, onOpen }: { roomId: string; item: ProjectedMe
       className="group relative aspect-square overflow-hidden rounded-lg bg-muted text-left"
       title={item.media.name}
     >
-      {item.kind === 'image' ? (
+      {error ? (
+        <span className="grid size-full place-items-center text-[10px] font-bold text-muted-foreground">媒体加载失败</span>
+      ) : item.kind === 'image' ? (
         url ? <img src={url} alt={item.media.name} className="size-full object-cover transition-transform group-hover:scale-105" />
           : <span className="grid size-full place-items-center text-[10px] font-bold text-muted-foreground">{loading ? '加载…' : '图片'}</span>
       ) : (
@@ -58,19 +63,33 @@ function MediaTile({ roomId, item, onOpen }: { roomId: string; item: ProjectedMe
 /** 会话信息面板：成员、共享媒体与文件、置顶消息、真实同步元数据。 */
 export function InfoPanel() {
   const {
-    client, active, identity, status, position, projected, canLoadOlder, olderBusy,
+    active, identity, status, position, projected, canLoadOlder, olderBusy,
     loadOlderMessages, retry, refresh, setInfoOpen, logout, setLightbox, togglePin,
-    contacts, addContact, startDirectChat,
+    contacts, selectContact, setNav, startDirectChat, trust, verifyContact, rotateKeys, remarks, outgoingRequests, blockedAccounts,
   } = useChat()
+  const { download, failed } = useMediaDownload(active?.conversation_id ?? '')
   const [tab, setTab] = useState<TabKey>('media')
+  const [securityBusy, setSecurityBusy] = useState('')
+  const [securityIssue, setSecurityIssue] = useState('')
+  async function runSecurity(key: string, operation: () => Promise<void>) {
+    setSecurityBusy(key)
+    setSecurityIssue('')
+    try {
+      await operation()
+    } catch (error) {
+      setSecurityIssue(explain(error))
+    } finally {
+      setSecurityBusy('')
+    }
+  }
   if (!active) return null
   const id = active.conversation_id
-  const title = roomTitle(active, identity.account)
+  const title = roomTitle(active, identity.account, remarks)
   const members = active.members ?? []
   const contactSet = new Set(contacts.map((c) => c.account))
 
   return (
-    <aside className="flex w-[320px] shrink-0 animate-in flex-col border-l border-border bg-card fade-in-0 slide-in-from-right-4 duration-200">
+    <aside className="fixed inset-y-0 right-0 z-30 flex w-[min(320px,100vw)] shrink-0 lg:static animate-in flex-col border-l border-border bg-card fade-in-0 slide-in-from-right-4 duration-200">
       <div className="flex h-[68px] shrink-0 items-center justify-between border-b border-border px-4">
         <h3 className="text-sm font-extrabold">会话信息</h3>
         <Button variant="ghost" size="icon-sm" onClick={() => setInfoOpen(false)} aria-label="关闭信息面板">
@@ -94,11 +113,56 @@ export function InfoPanel() {
             </span>
             <div className="mt-3 text-base font-extrabold">{title}</div>
             <div className="mt-1 text-xs font-semibold text-muted-foreground">{roomSubtitle(active, identity.account)}</div>
-            <Badge variant="muted" className="mt-2 gap-1">宿主可读 · {LABEL[status.state]}</Badge>
+            <Badge variant="muted" className="mt-2 gap-1">{PROFILE_LABEL[active.profile]} · {LABEL[status.state]}</Badge>
           </div>
         </div>
 
         <Separator />
+
+        {active.profile === 'mls' && (
+          <section className="space-y-3 border-b border-border px-4 py-3" aria-labelledby="mls-security">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 id="mls-security" className="text-xs font-extrabold">加密与身份</h4>
+              <Button size="sm" variant="secondary" disabled={Boolean(securityBusy)}
+                onClick={() => void runSecurity('rotate', () => rotateKeys())}>
+                {securityBusy === 'rotate' ? '正在换钥…' : active.rekey_required ? '移除失效设备并换钥' : '执行换钥'}
+              </Button>
+            </div>
+            <Button size="sm" variant="ghost" disabled={Boolean(securityBusy) || Boolean(active.rekey_required)}
+              onClick={() => void runSecurity('join-device', () => rotateKeys(true))}>
+              {securityBusy === 'join-device' ? '正在加入设备…' : '加入本账号已授权设备'}
+            </Button>
+            {active.rekey_required && (
+              <p role="status" className="text-xs text-destructive">有设备失效。移除失效设备并完成换钥后才能继续发送。</p>
+            )}
+            {members.filter((member) => member.account !== identity.account).map((member) => {
+              const contact = trust.find((entry) => entry.account === member.account)
+              return (
+                <div key={member.account} className="space-y-1.5 rounded-lg bg-muted px-3 py-2 text-xs">
+                  <strong className="block">{contactName(member, remarks)}</strong>
+                  <p className={contact?.state === 'changed' ? 'font-bold text-destructive' : 'text-muted-foreground'}>
+                    {contact ? TRUST_LABEL[contact.state] : '正在获取身份'}
+                  </p>
+                  {contact && (
+                    <>
+                      <p className="text-[11px] text-muted-foreground">通过其他可信渠道与对方逐段比对以下安全码。</p>
+                      <code className="block select-all break-words font-mono text-[10px]">
+                        {contact.fingerprint.match(/.{1,4}/g)?.join(' ')}
+                      </code>
+                      {contact.state !== 'verified' && (
+                        <Button size="sm" variant="ghost" disabled={Boolean(securityBusy)}
+                          onClick={() => void runSecurity(member.account, () => verifyContact(member.account, contact.fingerprint))}>
+                          标记为已核验
+                        </Button>
+                      )}
+                    </>
+                  )}
+                </div>
+              )
+            })}
+            {securityIssue && <p role="alert" className="text-xs text-destructive">{securityIssue}</p>}
+          </section>
+        )}
 
         <div className="px-4 pt-3 pb-4">
           <div className="grid grid-cols-4 gap-1 rounded-xl bg-muted p-1" role="tablist">
@@ -138,6 +202,7 @@ export function InfoPanel() {
                         kind: item.kind,
                         name: item.media.name,
                         mime: item.media.mime,
+                        encryption: item.media.encryption,
                       })}
                     />
                   ))}
@@ -160,12 +225,12 @@ export function InfoPanel() {
                     <div className="text-[11px] text-muted-foreground">
                       {formatBytes(item.file.size)} · {item.senderName}
                     </div>
+                    {failed === item.file.mediaId && <p role="alert" className="text-xs text-destructive">文件下载失败，请重试。</p>}
                   </div>
                   <Button size="icon-xs" variant="ghost" aria-label="下载文件"
-                    onClick={() => void downloadMedia(
-                      () => client.fetchMedia(identity.generation, id, item.file.mediaId, new AbortController().signal),
-                      item.file.name,
-                    )}>
+                    onClick={() => void download(item.file.mediaId, item.file.name, {
+                      encryption: item.file.encryption, mimeType: item.file.mime,
+                    })}>
                     <Download />
                   </Button>
                 </div>
@@ -199,35 +264,41 @@ export function InfoPanel() {
 
           {tab === 'members' && (
             <div className="mt-3 space-y-1">
+              {active.profile !== 'mls' && securityIssue && <p role="alert" className="text-xs text-destructive">{securityIssue}</p>}
               {members.length === 0 ? (
                 <p className="py-6 text-center text-xs text-muted-foreground">暂无成员信息</p>
               ) : members.map((member) => {
                 const isMe = member.account === identity.account
                 const isContact = contactSet.has(member.account)
+                const blocked = blockedAccounts.some((entry) => entry.account === member.account)
+                const pending = outgoingRequests.some((entry) => entry.to_account === member.account && entry.status === 'pending')
                 return (
                   <div key={member.account} className="flex items-center gap-2.5 rounded-xl px-2 py-1.5 hover:bg-muted">
                     <span
                       className="grid size-8 shrink-0 place-items-center rounded-full text-[11px] font-extrabold text-white"
                       style={{ background: roomColor(member.account) }}
                     >
-                      {avatarInitials(member.display_name || member.username)}
+                      {avatarInitials(contactName(member, remarks))}
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-xs font-bold">
-                        {member.display_name} {isMe && <span className="text-muted-foreground">(我)</span>}
+                        {contactName(member, remarks)} {isMe && <span className="text-muted-foreground">(我)</span>}
                       </div>
                       <div className="truncate text-[11px] text-muted-foreground">@{member.username}</div>
                     </div>
                     {!isMe && (
                       <div className="flex gap-1">
-                        {!isContact && (
-                          <Button size="icon-xs" variant="ghost" aria-label="加为联系人"
-                            onClick={() => void addContact(member.account)}>
-                            <UserPlus />
-                          </Button>
-                        )}
-                        <Button size="icon-xs" variant="secondary" aria-label="发起私聊"
-                          onClick={() => void startDirectChat(member.account)}>
+                        <Button size="icon-xs" variant="ghost" disabled={blocked && !isContact}
+                          aria-label={isContact ? '查看联系人' : pending ? '查看已发出的申请' : '发送好友申请'}
+                          onClick={() => {
+                            setInfoOpen(false)
+                            setNav('contacts')
+                            selectContact({ kind: isContact ? 'contact' : 'request', account: member })
+                          }}>
+                          <UserPlus />
+                        </Button>
+                        <Button size="icon-xs" variant="secondary" aria-label="发起私聊" disabled={blocked || Boolean(securityBusy)}
+                          onClick={() => void runSecurity(member.account, () => startDirectChat(member.account))}>
                           <PenLine />
                         </Button>
                       </div>

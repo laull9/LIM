@@ -20,9 +20,10 @@ const NAV: { key: NavKey; label: string; icon: typeof MessageSquare }[] = [
 /** 左侧潮汐导轨：品牌、视图切换、外观与账号菜单。 */
 export function Rail() {
   const {
-    identity, rooms, contacts, nav, setNav, refresh, status, setWorkspace, openSelfChat, logout,
+    identity, rooms, contacts, incomingRequests, nav, setNav, refresh, status, setWorkspace, openSelfChat, logout,
   } = useChat()
   const { theme, toggle } = useTheme()
+  const pendingCount = incomingRequests.filter((request) => request.status === 'pending').length
 
   return (
     <aside className={styles.rail}>
@@ -42,20 +43,21 @@ export function Rail() {
       <nav className={styles.nav}>
         {NAV.map(({ key, label, icon: Icon }) => {
           const active = nav === key
-          const count = key === 'chats' ? rooms.length : key === 'contacts' ? contacts.length : 0
+          const pending = key === 'contacts' ? pendingCount : 0
+          const count = key === 'chats' ? rooms.length : key === 'contacts' ? pending || contacts.length : 0
           return (
             <Tooltip key={key}>
               <TooltipTrigger asChild>
                 <button
                   className={styles.navBtn}
                   data-active={active}
-                  aria-label={count > 0 ? `${label}，共 ${count} 项` : label}
+                  aria-label={pending ? `${label}，${pending} 条待处理好友申请` : count ? `${label}，共 ${count} 项` : label}
                   aria-current={active ? 'page' : undefined}
                   onClick={() => setNav(key)}
                 >
                   <Icon size={21} strokeWidth={2.1} aria-hidden="true" />
                   {count > 0 && (
-                    <span className={styles.count}>{count > 99 ? '99+' : count}</span>
+                    <span className={styles.count} data-pending={key === 'contacts' ? pending > 0 : undefined}>{count > 99 ? '99+' : count}</span>
                   )}
                 </button>
               </TooltipTrigger>

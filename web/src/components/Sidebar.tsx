@@ -1,6 +1,6 @@
 import {
-  Bell, Bookmark, Check, Loader2, LogOut, MessageSquarePlus, Monitor, PenLine, RefreshCw,
-  Search, TriangleAlert, UserMinus, UserPlus, Users, X,
+  Ban, Bell, Bookmark, Check, ChevronRight, Loader2, LogOut, MessageSquarePlus, Monitor, RefreshCw,
+  Search, Star, TriangleAlert, UserPlus, Users, X,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { NavLink } from 'react-router'
@@ -11,9 +11,9 @@ import { Separator } from './ui/separator'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import { WaveLine } from './WaveDecor'
 import { useChat } from '../chat/chat-context'
-import { accountLabel, avatarInitials, roomColor, roomTitle } from '../chat/naming'
+import { accountLabel, avatarInitials, contactName, PROFILE_LABEL, roomColor, roomTitle } from '../chat/naming'
 import { explain } from '../chat/protocol'
-import type { Account, Conversation } from '../chat/protocol'
+import type { Account, AccountPrefs, ContactEntry, Conversation } from '../chat/protocol'
 import { roomKey } from '../chat/storage'
 import { useTheme } from '../theme'
 
@@ -27,8 +27,7 @@ function readDraft(key: string) {
   }
 }
 
-function RoomAvatar({ room, ownAccount, size = 44 }: { room: Conversation; ownAccount: string; size?: number }) {
-  const title = roomTitle(room, ownAccount)
+function RoomAvatar({ room, title, size = 44 }: { room: Conversation; title: string; size?: number }) {
   const bg = roomColor(room.conversation_id, room.kind)
   return (
     <span
@@ -54,7 +53,7 @@ function defaultPreview(room: Conversation) {
 function ChatsView() {
   const {
     rooms, roomsError, ready, active, search, setSearch, refresh, status, identity, setWorkspace,
-    previews,
+    previews, unread, openRoom, realtime, remarks,
   } = useChat()
   const [filter, setFilter] = useState<Filter>('all')
   const field = useRef<HTMLInputElement>(null)
@@ -65,7 +64,7 @@ function ChatsView() {
       if (filter === 'direct' && room.kind !== 'direct' && room.kind !== 'self') return false
       if (filter === 'group' && room.kind !== 'group') return false
       if (!query) return true
-      const title = roomTitle(room, identity.account).toLowerCase()
+      const title = roomTitle(room, identity.account, remarks).toLowerCase()
       const preview = (previews[room.conversation_id] ?? '').toLowerCase()
       return title.includes(query) || preview.includes(query) || room.conversation_id.toLowerCase().includes(query)
     })
@@ -75,9 +74,9 @@ function ChatsView() {
       if (diff !== 0) return diff
       const seqDiff = BigInt(b.last_seq) - BigInt(a.last_seq)
       if (seqDiff !== 0n) return seqDiff > 0n ? 1 : -1
-      return roomTitle(a, identity.account).localeCompare(roomTitle(b, identity.account))
+      return roomTitle(a, identity.account, remarks).localeCompare(roomTitle(b, identity.account, remarks))
     })
-  }, [rooms, filter, search, identity.account, previews])
+  }, [rooms, filter, search, identity.account, previews, remarks])
 
   const pinnedCount = ordered.filter((room) => room.kind === 'system' || room.kind === 'self').length
 
@@ -97,7 +96,7 @@ function ChatsView() {
     : status.state === 'offline'
       ? '潮汐暂退 · 正在重连…'
       : rooms.length > 0
-        ? '潮汐已同步 · 实时'
+        ? (realtime ? '潮汐已同步 · 实时推送' : '潮汐已同步 · 定时对账')
         : '暂无会话'
 
   return (
@@ -204,11 +203,16 @@ function ChatsView() {
                     to={`/c/${room.conversation_id}`}
                     className={styles.item}
                     data-active={selected}
+                    onClick={(event) => {
+                      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+                      event.preventDefault()
+                      openRoom(room.conversation_id)
+                    }}
                   >
-                    <RoomAvatar room={room} ownAccount={identity.account} />
+                    <RoomAvatar room={room} title={roomTitle(room, identity.account, remarks)} />
                     <div className="min-w-0">
                       <div className={styles.name}>
-                        <span className="truncate">{roomTitle(room, identity.account)}</span>
+                        <span className="truncate">{roomTitle(room, identity.account, remarks)}</span>
                         {room.kind === 'system' && (
                           <span className="shrink-0 rounded-full bg-coral/15 px-1.5 py-0.5 text-[10px] font-extrabold text-coral">
                             官方
@@ -230,7 +234,10 @@ function ChatsView() {
                       </div>
                     </div>
                     <div className={styles.meta}>
-                      <span className={styles.time}>#{room.last_seq}</span>
+                      <span className={styles.time}>{PROFILE_LABEL[room.profile]}</span>
+                      {unread.includes(room.conversation_id) && (
+                        <span className="ml-auto mt-1 block size-2 rounded-full bg-tide" role="img" aria-label="有新消息" />
+                      )}
                     </div>
                   </NavLink>
                 </div>
@@ -243,92 +250,78 @@ function ChatsView() {
   )
 }
 
+const CONTACT_SHORTCUTS = [
+  { kind: 'requests', label: '新的朋友', Icon: UserPlus },
+  { kind: 'groups', label: '我的群聊', Icon: Users },
+  { kind: 'blocks', label: '黑名单', Icon: Ban },
+] as const
+
 function ContactsView() {
   const {
-    client, identity, contacts, contactsError, addContact, removeContact,
-    startDirectChat, openSelfChat, openSystemChat, setWorkspace,
+    client, identity, contacts, contactsError, contactsReady, contactSelection, selectContact,
+    incomingRequests, outgoingRequests, blockedAccounts, refreshContacts, setWorkspace,
   } = useChat()
   const [query, setQuery] = useState('')
-  const [remote, setRemote] = useState<Account[]>([])
-  const [searching, setSearching] = useState(false)
-  const [busyId, setBusyId] = useState('')
-  const [issue, setIssue] = useState('')
+  const [found, setFound] = useState<{ query: string; users: Account[]; issue?: string } | null>(null)
+  const normalized = query.trim().replace(/^@/, '')
+  const needle = normalized.toLocaleLowerCase()
 
-  const contactIds = useMemo(() => new Set(contacts.map((c) => c.account)), [contacts])
+  const groups = useMemo(() => {
+    const grouped = new Map<string, ContactEntry[]>()
+    const matches = contacts.filter((account) =>
+      [account.remark, account.display_name, account.username].some((value) => value?.toLocaleLowerCase().includes(needle)))
+    for (const account of matches.sort((a, b) => contactName(a).localeCompare(contactName(b), 'zh-CN'))) {
+      const initial = contactName(account).replace(/^@/, '').match(/^\p{L}/u)?.[0]?.toUpperCase() ?? '#'
+      const label = account.starred ? '星标联系人' : account.group_tag?.trim() || initial
+      const key = account.starred ? '0' : `1:${label}`
+      const rows = grouped.get(key) ?? []
+      rows.push(account)
+      grouped.set(key, rows)
+    }
+    return [...grouped].sort(([a], [b]) => a.localeCompare(b, 'zh-CN'))
+  }, [contacts, needle])
 
-  const localMatches = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    if (!q) return contacts
-    return contacts.filter((c) => c.display_name.toLowerCase().includes(q) || c.username.toLowerCase().includes(q))
-  }, [contacts, query])
-
-  const remoteSuggestions = useMemo(
-    () => (query.trim()
-      ? remote.filter((u) => u.account !== identity.account && !contactIds.has(u.account))
-      : []),
-    [query, remote, identity.account, contactIds],
-  )
+  const result = found?.query === normalized ? found : null
+  const remote = result?.users.filter((user) => user.account !== identity.account
+    && !contacts.some((entry) => entry.account === user.account)
+    && !blockedAccounts.some((entry) => entry.account === user.account)) ?? []
+  const incomingCount = incomingRequests.filter((entry) => entry.status === 'pending').length
 
   useEffect(() => {
-    const q = query.trim()
-    if (!q) return
+    if (!normalized) return
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
-      setSearching(true)
-      void client.searchAccounts(identity.generation, q, controller.signal)
-        .then((result) => {
-          if (!controller.signal.aborted) {
-            setRemote(result.users)
-            setIssue('')
-          }
+      void client.searchAccounts(identity.generation, normalized, controller.signal)
+        .then(({ users }) => {
+          if (!controller.signal.aborted) setFound({ query: normalized, users })
         })
         .catch((error: unknown) => {
-          if (!controller.signal.aborted) setIssue(explain(error))
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) setSearching(false)
+          if (!controller.signal.aborted) setFound({ query: normalized, users: [], issue: explain(error) })
         })
     }, 220)
-    return () => {
-      window.clearTimeout(timer)
-      controller.abort()
-    }
-  }, [client, identity.generation, query])
+    return () => { window.clearTimeout(timer); controller.abort() }
+  }, [client, identity.generation, normalized])
 
-  async function onAdd(account: Account) {
-    setBusyId(account.account)
-    setIssue('')
-    try {
-      await addContact(account.account)
-    } catch (error) {
-      setIssue(explain(error))
-    } finally {
-      setBusyId('')
-    }
-  }
-
-  async function onRemove(accountId: string) {
-    setBusyId(accountId)
-    setIssue('')
-    try {
-      await removeContact(accountId)
-    } catch (error) {
-      setIssue(explain(error))
-    } finally {
-      setBusyId('')
-    }
-  }
-
-  async function onChat(accountId: string) {
-    setBusyId(accountId)
-    setIssue('')
-    try {
-      await startDirectChat(accountId)
-    } catch (error) {
-      setIssue(explain(error))
-    } finally {
-      setBusyId('')
-    }
+  function accountRow(user: ContactEntry, kind: 'contact' | 'request') {
+    const name = contactName(user)
+    const selected = contactSelection?.kind === kind && contactSelection.account.account === user.account
+    const sent = kind === 'request' && outgoingRequests.some((entry) =>
+      entry.to_account === user.account && entry.status === 'pending')
+    return (
+      <button key={user.account} type="button" className={styles.item} data-active={selected}
+        aria-current={selected ? 'true' : undefined} onClick={() => selectContact({ kind, account: user })}>
+        <span className={`${styles.tile} size-10 rounded-full`} style={{ background: roomColor(user.account) }} aria-hidden="true">
+          {avatarInitials(name)}
+        </span>
+        <span className="min-w-0">
+          <span className={`${styles.name} block truncate`}>{name}</span>
+          <span className={`${styles.preview} block truncate`}>@{user.username}</span>
+        </span>
+        {user.starred ? <Star size={14} className="fill-amber text-amber" aria-label="已加星标" />
+          : sent ? <span className="text-[11px] font-semibold text-muted-foreground">已申请</span>
+            : <ChevronRight size={15} className="text-muted-foreground" aria-hidden="true" />}
+      </button>
+    )
   }
 
   return (
@@ -338,159 +331,108 @@ function ContactsView() {
           <div>
             <h1 className="text-xl font-extrabold tracking-tight">联系人</h1>
             <p className="mt-0.5 text-xs font-medium text-muted-foreground">
-              {contacts.length > 0 ? `${contacts.length} 位联系人` : '按用户名或昵称添加好友'}
+              {contactsReady ? `${contacts.length} 位联系人` : '正在同步通讯录…'}
             </p>
           </div>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button size="icon-sm" variant="default" onClick={() => setWorkspace('new')} aria-label="创建群聊">
-                <Users />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>发起群聊</TooltipContent>
-          </Tooltip>
+          <Button size="icon-sm" onClick={() => setWorkspace('new')} title="创建群聊" aria-label="创建群聊"><Users /></Button>
         </div>
-
         <div className="relative mt-4">
           <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-          <Input
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索联系人或查找新用户…"
-            className="border-transparent bg-muted pl-9 pr-8 focus-visible:bg-card"
-          />
-          {query && (
-            <button
-              className="absolute right-2 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-md text-muted-foreground hover:bg-accent"
-              onClick={() => setQuery('')}
-              aria-label="清除搜索"
-            >
-              <X size={14} />
-            </button>
-          )}
+          <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)}
+            placeholder="搜索联系人或查找用户" aria-label="搜索备注、昵称或用户名"
+            className="border-transparent bg-muted pl-9 focus-visible:bg-card" />
         </div>
       </header>
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
-        <div className={styles.sectionLabel}>内置空间</div>
-        <div className="space-y-1">
-          <button
-            type="button"
-            onClick={() => void openSelfChat()}
-            className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-muted"
-          >
-            <span className="grid size-10 shrink-0 place-items-center rounded-xl text-white" style={{ background: '#0f8b8d' }}>
-              <Bookmark size={18} />
-            </span>
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-sm font-bold">与自己对话</div>
-              <div className="truncate text-xs text-muted-foreground">私人随手记 · 多设备实时同步</div>
-            </div>
-          </button>
-          <button
-            type="button"
-            onClick={openSystemChat}
-            className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-muted"
-          >
-            <span className="grid size-10 shrink-0 place-items-center rounded-xl text-white" style={{ background: '#f26b4e' }}>
-              <Bell size={18} />
-            </span>
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-sm font-bold">系统消息</div>
-              <div className="truncate text-xs text-muted-foreground">登录安全提醒与系统公告</div>
-            </div>
-          </button>
-        </div>
-
-        {(issue || contactsError) && (
-          <p role="alert" className="mt-2 px-2 text-xs font-bold text-coral">{issue || contactsError}</p>
-        )}
-
-        {query.trim() && (
-          <div className="mt-3">
-            <div className={styles.sectionLabel}>
-              全站用户 {searching ? '· 搜索中…' : ''}
-            </div>
-            {remoteSuggestions.length === 0 && !searching ? (
-              <p className="px-3 py-2 text-xs text-muted-foreground">没有更多可添加的匹配账号。</p>
-            ) : (
-              <div className="space-y-0.5">
-                {remoteSuggestions.map((user) => (
-                  <div key={user.account} className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 hover:bg-muted">
-                    <span
-                      className="grid size-9 shrink-0 place-items-center rounded-full text-xs font-extrabold text-white"
-                      style={{ background: roomColor(user.account) }}
-                    >
-                      {avatarInitials(user.display_name || user.username)}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-bold">{user.display_name}</div>
-                      <div className="truncate text-xs text-muted-foreground">@{user.username}</div>
-                    </div>
-                    <Button size="icon-xs" variant="secondary" disabled={busyId === user.account}
-                      onClick={() => void onAdd(user)} aria-label="添加联系人">
-                      <UserPlus />
-                    </Button>
-                    <Button size="icon-xs" variant="default" disabled={busyId === user.account}
-                      onClick={() => void onChat(user.account)} aria-label="发起私聊">
-                      <PenLine />
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        <div className="mt-3">
-          <div className={styles.sectionLabel}>我的联系人 ({localMatches.length})</div>
-          {localMatches.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs text-muted-foreground">
-              {query.trim() ? '当前联系人中没有匹配项。' : '还没有联系人，在上方输入用户名搜索并添加。'}
-            </div>
-          ) : (
-            <div className="space-y-0.5">
-              {localMatches.map((user) => (
-                <div key={user.account} className="group flex items-center gap-2.5 rounded-xl px-2.5 py-2 transition-colors hover:bg-muted">
-                  <span
-                    className="grid size-10 shrink-0 place-items-center rounded-full text-xs font-extrabold text-white"
-                    style={{ background: roomColor(user.account) }}
-                  >
-                    {avatarInitials(user.display_name || user.username)}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-bold">{user.display_name}</div>
-                    <div className="truncate text-xs text-muted-foreground">@{user.username}</div>
-                  </div>
-                  <div className="flex gap-1 opacity-80 group-hover:opacity-100">
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button size="icon-xs" variant="secondary" disabled={busyId === user.account}
-                          onClick={() => void onChat(user.account)} aria-label="发消息">
-                          <PenLine />
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent>发消息</TooltipContent>
-                    </Tooltip>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button size="icon-xs" variant="ghost" disabled={busyId === user.account}
-                          onClick={() => void onRemove(user.account)} aria-label="移除联系人"
-                          className="text-muted-foreground hover:text-coral">
-                          <UserMinus />
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent>移除</TooltipContent>
-                    </Tooltip>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+      <div className="min-h-0 flex-1 overflow-y-auto pb-4">
+        <nav aria-label="通讯录快捷入口">
+          {CONTACT_SHORTCUTS.map(({ kind, label, Icon }) => {
+            const selected = contactSelection?.kind === kind
+            return (
+              <button key={kind} type="button" className={styles.item} data-active={selected}
+                aria-current={selected ? 'page' : undefined} onClick={() => selectContact({ kind })}>
+                <span className="grid size-10 place-items-center rounded-xl bg-accent text-accent-foreground"><Icon size={18} /></span>
+                <span className="text-sm font-bold">{label}</span>
+                {kind === 'requests' && incomingCount > 0
+                  ? <span className="rounded-full bg-coral px-2 py-0.5 text-xs font-bold text-white"
+                    aria-label={`${incomingCount} 条待处理好友申请`}>{incomingCount}</span>
+                  : <ChevronRight size={15} className="text-muted-foreground" aria-hidden="true" />}
+              </button>
+            )
+          })}
+        </nav>
+        {contactsError && <div className="mx-4 my-2 rounded-xl bg-muted p-3">
+          <p role="alert" className="text-xs text-destructive">{contactsError}</p>
+          <Button variant="link" size="sm" onClick={() => void refreshContacts()}>重试同步通讯录</Button>
+        </div>}
+        <nav className="mt-3" aria-label="我的联系人">
+          {groups.map(([key, accounts]) => (
+            <section key={key} className="mb-2">
+              <h2 className={`${styles.sectionLabel} mx-3`}>{key === '0' ? '星标联系人' : key.slice(2)}</h2>
+              {accounts.map((user) => accountRow(user, 'contact'))}
+            </section>
+          ))}
+          {contactsReady && groups.length === 0 && <p className="px-5 py-4 text-xs text-muted-foreground">
+            {needle ? '没有匹配的联系人。' : '搜索用户名，向对方发送好友申请。'}
+          </p>}
+        </nav>
+        {normalized && <section className="mt-2">
+          <h2 className={`${styles.sectionLabel} mx-3`}>查找新朋友</h2>
+          {!result ? <p role="status" className="px-5 py-2 text-xs text-muted-foreground">正在搜索…</p>
+            : result.issue ? <p role="alert" className="px-5 py-2 text-xs text-destructive">{result.issue}</p>
+              : remote.length ? remote.map((user) => accountRow(user, 'request'))
+                : <p className="px-5 py-2 text-xs text-muted-foreground">没有更多匹配用户。</p>}
+        </section>}
       </div>
     </>
+  )
+}
+
+function PrivacySettings() {
+  const { accountPrefs, setAccountPrefs, contactsError, refreshContacts } = useChat()
+  const [busy, setBusy] = useState(false)
+  const [issue, setIssue] = useState('')
+
+  async function change(patch: Partial<AccountPrefs>) {
+    setBusy(true)
+    setIssue('')
+    try {
+      await setAccountPrefs(patch)
+    } catch (error) {
+      setIssue(explain(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <fieldset className="my-4 space-y-3" disabled={busy}>
+      <legend className="text-[11px] font-extrabold tracking-wider text-muted-foreground">隐私</legend>
+      {accountPrefs === null ? <p className="text-xs text-muted-foreground">当前服务版本尚未提供隐私偏好。</p>
+        : !accountPrefs ? contactsError ? <div>
+          <p role="alert" className="text-xs text-destructive">{contactsError}</p>
+          <Button variant="link" size="sm" onClick={() => void refreshContacts()}>重新读取隐私偏好</Button>
+        </div> : <p role="status" className="text-xs text-muted-foreground">正在读取隐私偏好…</p> : <>
+          <label className="flex items-center justify-between gap-2 text-sm font-bold">
+            谁可以发起私聊
+            <select className="rounded-lg border border-border bg-card px-2 py-1.5 text-xs"
+              value={accountPrefs.direct_policy}
+              onChange={(event) => void change({ direct_policy: event.target.value as AccountPrefs['direct_policy'] })}>
+              <option value="everyone">任何人</option><option value="contacts_only">仅联系人</option>
+            </select>
+          </label>
+          <label className="flex items-center justify-between gap-2 text-sm font-bold">
+            谁可以发起通话
+            <select className="rounded-lg border border-border bg-card px-2 py-1.5 text-xs"
+              value={accountPrefs.call_policy}
+              onChange={(event) => void change({ call_policy: event.target.value as AccountPrefs['call_policy'] })}>
+              <option value="everyone">任何人</option><option value="contacts_only">仅联系人</option>
+              <option value="nobody">拒绝所有人</option>
+            </select>
+          </label>
+          {busy && <p role="status" className="text-xs text-muted-foreground">正在保存…</p>}
+          {issue && <p role="alert" className="text-xs text-destructive">{issue}</p>}
+        </>}
+    </fieldset>
   )
 }
 
@@ -502,7 +444,7 @@ function SettingsView() {
     <>
       <header className="px-5 pt-5 pb-3">
         <h1 className="text-xl font-extrabold tracking-tight">设置</h1>
-        <p className="mt-0.5 text-xs font-medium text-muted-foreground">外观 · 快捷键 · 设备管理</p>
+        <p className="mt-0.5 text-xs font-medium text-muted-foreground">外观 · 隐私 · 设备管理</p>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-6">
         <div className="flex items-center gap-3 rounded-2xl bg-muted p-3">
@@ -559,6 +501,8 @@ function SettingsView() {
         </div>
         <Separator />
 
+        <PrivacySettings />
+        <Separator />
         <div className="mt-4 space-y-2">
           <Button variant="secondary" className="w-full justify-start" onClick={() => setWorkspace('devices')}>
             <Monitor /> 管理已登录设备

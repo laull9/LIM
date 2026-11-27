@@ -1,5 +1,4 @@
 module;
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -15,6 +14,8 @@ export module lim.server.binary;
 import lim.frame;
 import lim.server.config;
 import lim.server.contract;
+import lim.server.hub;
+import lim.server.rate;
 import lim.storage;
 
 export namespace lim::server {
@@ -30,9 +31,11 @@ struct WireReply {
 };
 
 [[nodiscard]] WireReply wire_error(Failure failure, std::string_view request_id = {});
+[[nodiscard]] WireReply wire_rate_limited(std::string_view request_id = {});
 [[nodiscard]] WireReply append_record(Store& store, const Config& config, std::string_view token,
-                                      Id conversation, std::string_view body,
-                                      std::atomic<std::uint64_t>& revision);
+                                      Id conversation, std::optional<Id> header_generation,
+                                      std::string_view body, NotificationHub& hub,
+                                      RateLimiter& rate);
 [[nodiscard]] WireReply read_records(Store& store, const Config& config, std::string_view token,
                                      Id generation, const Read& query);
 [[nodiscard]] std::optional<WireReply> wait_for_events(Store& store, const Config& config,
@@ -51,14 +54,11 @@ WireReply error(Error code, std::string_view request_id = {}) {
 
 Result<Session> session_for(Store& store, const Config& config, std::string_view token,
                             Id generation) {
-    const auto principal = authenticate(store, config, token);
-    if (!principal.session) {
-        return std::unexpected(Failure{Error::Unauthenticated, std::nullopt});
+    const auto principal = authenticate_device(store, config, token, generation);
+    if (!principal) {
+        return std::unexpected(principal.error());
     }
-    if (principal.session->generation != generation) {
-        return std::unexpected(Failure{Error::RecoveryRequired, std::nullopt});
-    }
-    return *principal.session;
+    return *principal->session;
 }
 
 std::string get_text(const Json& header, const char* key) {
@@ -87,15 +87,23 @@ void append_size(std::string& out, std::uint32_t size) {
 Json event_header(const Event& event, Id conversation, Id generation) {
     auto header = Json::object();
     header["v"] = 1;
-    header["type"] = "event.message";
+    header["type"] = event.kind == EventKind::MlsCommit ? "event.mls_commit" : "event.message";
     header["recovery_generation"] = encode_id(generation);
     header["conversation_id"] = encode_id(conversation);
     header["conversation_seq"] = std::to_string(event.seq);
     header["device_id"] = encode_id(event.sender_device);
     header["account_id"] = encode_id(event.sender_account);
     header["client_message_id"] = encode_id(event.client_message_id);
+    header["username"] = event.username;
+    header["display_name"] = event.display_name;
+    header["created_at"] = event.created_at;
     header["profile"] = "host";
     header["content_type"] = std::string(content_type(event.format));
+    if (const auto* mls = std::get_if<MlsMessage>(&event.format)) {
+        header["profile"] = "mls";
+        header["group_instance_id"] = encode_id(mls->group_instance);
+        header["epoch"] = std::to_string(mls->epoch);
+    }
     return header;
 }
 
@@ -113,8 +121,17 @@ WireReply wire_error(Failure failure, std::string_view request_id) {
     return {info.http, body.dump()};
 }
 
+WireReply wire_rate_limited(std::string_view request_id) {
+    auto body = Json::object();
+    body["code"] = "rate_limited";
+    body["request_id"] = std::string(request_id);
+    body["retryable"] = true;
+    return {429, body.dump()};
+}
+
 WireReply append_record(Store& store, const Config& config, std::string_view token, Id conversation,
-                        std::string_view body, std::atomic<std::uint64_t>& revision) {
+                        std::optional<Id> header_generation, std::string_view body,
+                        NotificationHub& hub, RateLimiter& rate) {
     const auto bytes = std::as_bytes(std::span(body.data(), body.size()));
     const auto frame = wire::split_frame(bytes, wire::PayloadClass::Message);
     if (!frame) {
@@ -136,12 +153,15 @@ WireReply append_record(Store& store, const Config& config, std::string_view tok
     const auto key = parse_id(get_text(*header, "client_message_id"));
     if (!header->contains("v") || (*header)["v"] != 1 ||
         get_text(*header, "type") != "message.send" || !generation || room != conversation ||
-        !key || *key == Id{}) {
+        !key || *key == Id{} || (header_generation && header_generation != generation)) {
         return error(Error::InvalidArgument, request_id);
     }
     const auto session = session_for(store, config, token, *generation);
     if (!session) {
         return wire_error(session.error(), request_id);
+    }
+    if (!rate.take(RateClass::Write)) {
+        return wire_rate_limited(request_id);
     }
     const auto wrong_sender = [&](const char* field) {
         return header->contains(field) && parse_id(get_text(*header, field)) != session->device;
@@ -149,22 +169,35 @@ WireReply append_record(Store& store, const Config& config, std::string_view tok
     if (wrong_sender("sender") || wrong_sender("device_id")) {
         return error(Error::InvalidArgument, request_id);
     }
-    if (get_text(*header, "profile") != "host") {
+    const auto profile = get_text(*header, "profile");
+    const auto type = get_text(*header, "content_type");
+    const auto payload = text_view(frame->payload);
+    MessageFormat format;
+    if (profile == "mls") {
+        const auto group = parse_id(get_text(*header, "group_instance_id"));
+        const auto epoch = parse_sequence(get_text(*header, "epoch"));
+        if (type != "mls" || !group || *group == Id{} || !epoch || payload.empty()) {
+            return error(Error::InvalidArgument, request_id);
+        }
+        format = MlsMessage{*group, *epoch};
+    } else if (profile == "host") {
+        const auto host = host_content(type);
+        if (!host || payload.empty() ||
+            (*host == HostContent::Text && !LString::valid_utf8(payload)) ||
+            (*host == HostContent::Json && !parse_json(payload)) ||
+            header->contains("group_instance_id") || header->contains("epoch")) {
+            return error(Error::InvalidArgument, request_id);
+        }
+        format = *host;
+    } else {
         return error(Error::ProfileMismatch, request_id);
     }
-    const auto type = host_content(get_text(*header, "content_type"));
-    const auto payload = text_view(frame->payload);
-    if (!type || payload.empty() || (*type == HostContent::Text && !LString::valid_utf8(payload)) ||
-        (*type == HostContent::Json && !parse_json(payload)) ||
-        header->contains("group_instance_id") || header->contains("epoch")) {
-        return error(Error::InvalidArgument, request_id);
-    }
-    const auto receipt = store.append(*session, {conversation, *key, *type, frame->payload});
+    const auto receipt = store.append(*session, {conversation, *key, format, frame->payload});
     if (!receipt) {
         return wire_error(receipt.error(), request_id);
     }
     if (!receipt->replayed) {
-        revision.fetch_add(1);
+        hub.hint(conversation, receipt->seq);
     }
     auto reply = Json::object();
     reply["v"] = 1;
@@ -194,9 +227,6 @@ WireReply read_records(Store& store, const Config& config, std::string_view toke
     std::string body;
     body.reserve(payload_bytes + page->events.size() * 400);
     for (const auto& event : page->events) {
-        if (event.kind != EventKind::Message || content_type(event.format).empty()) {
-            return {500, R"({"code":"internal_error","request_id":"","retryable":false})"};
-        }
         const auto header = event_header(event, query.conversation, generation).dump();
         append_size(body, static_cast<std::uint32_t>(4 + header.size() + event.payload.size()));
         append_size(body, static_cast<std::uint32_t>(header.size()));

@@ -1,14 +1,15 @@
 module;
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <initializer_list>
 #include <memory>
 #include <span>
 #include <sqlite3.h>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -63,7 +64,7 @@ using StatementLease = std::unique_ptr<sqlite3_stmt, Release>;
 
 class SqliteRows final : public Rows {
   public:
-    SqliteRows(StatementLease stmt, std::initializer_list<Parameter> parameters)
+    SqliteRows(StatementLease stmt, std::span<const Parameter> parameters)
         : stmt_(std::move(stmt)) {
         unsigned int position = 1;
         for (const auto& parameter : parameters) {
@@ -72,12 +73,19 @@ class SqliteRows final : public Rows {
             if (const auto* number = std::get_if<std::int64_t>(&parameter)) {
                 check(sqlite3_bind_int64(stmt_.get(), index, *number));
             } else if (const auto* text = std::get_if<std::string_view>(&parameter)) {
-                check(sqlite3_bind_text64(stmt_.get(), index, text->data(), text->size(),
-                                          SQLITE_TRANSIENT, SQLITE_UTF8));
+                if (text->find('\0') != text->npos) {
+                    throw DatabaseError{};
+                }
+                check(sqlite3_bind_text64(stmt_.get(), index, text->empty() ? "" : text->data(),
+                                          text->size(), SQLITE_TRANSIENT, SQLITE_UTF8));
             } else {
                 const auto bytes = std::get<Bytes>(parameter);
-                check(sqlite3_bind_blob64(stmt_.get(), index, bytes.data(), bytes.size(),
-                                          SQLITE_TRANSIENT));
+                if (bytes.empty()) {
+                    check(sqlite3_bind_zeroblob(stmt_.get(), index, 0));
+                } else {
+                    check(sqlite3_bind_blob64(stmt_.get(), index, bytes.data(), bytes.size(),
+                                              SQLITE_TRANSIENT));
+                }
             }
         }
     }
@@ -123,17 +131,9 @@ class SqliteDatabase final : public Database {
 
     void configure() override {
         check(sqlite3_busy_timeout(db_.get(), 2000));
-        auto rows = query("PRAGMA journal_mode=WAL", {});
-        if (!rows->next()) {
-            throw DatabaseError{};
-        }
-        const auto mode = rows->bytes(0);
-        if (mode.size() != 3 ||
-            std::string_view(reinterpret_cast<const char*>(mode.data()), mode.size()) != "wal") {
-            throw DatabaseError{};
-        }
-        rows.reset();
-        script("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
+        enable_wal();
+        script("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048; PRAGMA "
+               "mmap_size=0");
         auto synchronous = query("PRAGMA synchronous", {});
         auto foreign_keys = query("PRAGMA foreign_keys", {});
         if (!synchronous->next() || synchronous->integer(0) != 2 || !foreign_keys->next() ||
@@ -154,12 +154,32 @@ class SqliteDatabase final : public Database {
         sqlite3_exec(db_.get(), "ROLLBACK", nullptr, nullptr, nullptr);
     }
 
-    std::unique_ptr<Rows> query(const char* sql,
-                                std::initializer_list<Parameter> parameters) override {
+    std::unique_ptr<Rows> query(const char* sql, std::span<const Parameter> parameters) override {
         return std::make_unique<SqliteRows>(lease(sql), parameters);
     }
 
   private:
+    void enable_wal() {
+        using namespace std::chrono_literals;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        for (;;) {
+            try {
+                auto rows = query("PRAGMA journal_mode=WAL", {});
+                if (!rows->next() || rows->text(0) != "wal") {
+                    throw DatabaseError{};
+                }
+                return;
+            } catch (const DatabaseError& error) {
+                // Concurrent opens can race the rollback-journal to WAL transition.
+                // SQLite can return BUSY without invoking the connection's busy handler.
+                if (!error.busy || std::chrono::steady_clock::now() >= deadline) {
+                    throw;
+                }
+                std::this_thread::sleep_for(10ms);
+            }
+        }
+    }
+
     std::unique_ptr<sqlite3_stmt, Finalize> prepare(const char* sql, unsigned int flags) {
         sqlite3_stmt* stmt = nullptr;
         const auto rc = sqlite3_prepare_v3(db_.get(), sql, -1, flags, &stmt, nullptr);
@@ -169,7 +189,7 @@ class SqliteDatabase final : public Database {
     }
 
     StatementLease lease(const char* sql) {
-        constexpr std::size_t kMaxStatements = 32;
+        constexpr std::size_t kMaxStatements = 128;
         const auto existing = statements_.find(std::string_view(sql));
         if (existing != statements_.end()) {
             auto& statement = existing->second;

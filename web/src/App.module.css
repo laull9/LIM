@@ -1,8 +1,15 @@
 .app {
   height: 100dvh;
   display: flex;
+  flex-direction: column;
   overflow: hidden;
   background: var(--background);
+}
+
+.workArea {
+  display: flex;
+  flex: 1;
+  min-height: 0;
 }
 
 .main {
@@ -305,8 +312,22 @@
   display: contents;
 }
 
-@media (max-width: 768px) {
-  .app[data-room-open="true"] .sidebarSlot {
+@media (width < 768px) {
+  .app[data-detail-open="true"] .sidebarSlot {
     display: none;
+  }
+
+  .app[data-detail-open="false"] .main {
+    display: none;
+  }
+
+  .app[data-detail-open="false"] .sidebarSlot {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .sidebarSlot > section {
+    width: 100%;
   }
 }

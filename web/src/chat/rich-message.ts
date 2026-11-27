@@ -1,3 +1,6 @@
+import { z } from 'zod'
+import { senderLabel } from './naming'
+import type { MediaEncryption } from './encrypted-media'
 import type { PendingMessage, SavedMessage } from './storage'
 import type { SendContentType } from './protocol'
 
@@ -6,9 +9,21 @@ export interface MediaRef {
   mime: string
   name: string
   size: number
+  encryption?: MediaEncryption
   width?: number
   height?: number
   duration?: number
+}
+
+export interface VoiceRef {
+  mediaId: string
+  mime: string
+  duration: number
+  waveform: number[]
+  codec?: string
+  name?: string
+  size?: number
+  encryption?: MediaEncryption
 }
 
 export interface ReplyRef {
@@ -17,11 +32,23 @@ export interface ReplyRef {
   preview: string
 }
 
+const callRecord = z.object({
+  callId: z.string().min(1),
+  media: z.literal('audio'),
+  outcome: z.enum(['completed', 'missed', 'declined', 'canceled', 'failed']),
+  duration: z.number().int().nonnegative(),
+})
+export type CallRecord = z.infer<typeof callRecord>
+export const CALL_OUTCOME_LABEL: Record<CallRecord['outcome'], string> = {
+  completed: '已通话', missed: '未接听', declined: '已拒接', canceled: '已取消', failed: '连接失败',
+}
+
 export type RichPayload =
   | { v: 1; lim_msg: true; kind: 'text'; text: string; replyTo?: ReplyRef; ts?: number }
   | { v: 1; lim_msg: true; kind: 'image'; images: MediaRef[]; text?: string; replyTo?: ReplyRef; ts?: number }
   | { v: 1; lim_msg: true; kind: 'video'; video: MediaRef; text?: string; replyTo?: ReplyRef; ts?: number }
-  | { v: 1; lim_msg: true; kind: 'voice'; voice: { mediaId: string; mime: string; duration: number; waveform: number[] }; replyTo?: ReplyRef; ts?: number }
+  | { v: 1; lim_msg: true; kind: 'call_record'; call: CallRecord; ts?: number }
+  | { v: 1; lim_msg: true; kind: 'voice'; voice: VoiceRef; replyTo?: ReplyRef; ts?: number }
   | { v: 1; lim_msg: true; kind: 'file'; file: MediaRef & { ext: string }; text?: string; replyTo?: ReplyRef; ts?: number }
   | { v: 1; lim_msg: true; kind: 'code'; code: { lang: string; content: string }; text?: string; replyTo?: ReplyRef; ts?: number }
   | { v: 1; lim_msg: true; kind: 'location'; location: { name: string; address: string; lat?: number; lng?: number }; replyTo?: ReplyRef; ts?: number }
@@ -38,6 +65,7 @@ export type DisplayKind =
   | 'image'
   | 'video'
   | 'voice'
+  | 'call_record'
   | 'file'
   | 'code'
   | 'location'
@@ -121,9 +149,24 @@ export function parseRichMessage(contentType: SendContentType | 'application/oct
     if (candidate.v !== 1 || candidate.lim_msg !== true || typeof candidate.kind !== 'string') {
       return null
     }
+    if (candidate.kind === 'call_record') {
+      const call = callRecord.safeParse(candidate.call)
+      if (!call.success || (candidate.ts !== undefined && !Number.isFinite(candidate.ts))) return null
+      return { v: 1, lim_msg: true, kind: 'call_record', call: call.data, ts: candidate.ts }
+    }
     return candidate as RichPayload
   } catch {
     return null
+  }
+}
+
+export function hasEncryptedAttachments(payload: RichPayload): boolean {
+  switch (payload.kind) {
+    case 'image': return payload.images.length > 0 && payload.images.every((image) => image.encryption?.alg === 'AES-256-GCM')
+    case 'video': return payload.video.encryption?.alg === 'AES-256-GCM'
+    case 'voice': return payload.voice.encryption?.alg === 'AES-256-GCM'
+    case 'file': return payload.file.encryption?.alg === 'AES-256-GCM'
+    default: return true
   }
 }
 
@@ -176,6 +219,7 @@ export function summarizeContent(contentType: SendContentType | 'application/oct
       return rich.text ? `📷 ${rich.text}` : rich.images.length > 1 ? `📷 ${rich.images.length} 张照片` : '📷 照片'
     case 'video':
       return rich.text ? `🎬 ${rich.text}` : `🎬 ${rich.video.name || '视频'}`
+    case 'call_record': return '[语音通话]'
     case 'voice':
       return `🎙 语音 ${formatDuration(rich.voice.duration)}`
     case 'file':
@@ -201,18 +245,12 @@ export function summarizeProjected(msg: ProjectedMessage): string {
   return msg.text
 }
 
-function actorName(item: SavedMessage | PendingMessage, ownName: string) {
-  if ('status' in item) return ownName
-  if (item.display_name) return item.display_name
-  if (item.username) return `@${item.username}`
-  return `设备 ${item.device.slice(-2).toUpperCase()}`
-}
-
 export function projectTimeline(
   items: (SavedMessage | PendingMessage)[],
   ownAccount: string,
   ownDevice: string,
   ownName: string,
+  remarks?: ReadonlyMap<string, string>,
 ): ProjectedTimeline {
   const messages: ProjectedMessage[] = []
   const bySeq = new Map<string, ProjectedMessage>()
@@ -224,7 +262,7 @@ export function projectTimeline(
     const contentType = pending ? (item.contentType ?? 'text/plain') : item.type
     const rich = parseRichMessage(contentType, item.text)
     const senderId = pending ? ownAccount : (item.account ?? item.device)
-    const senderName = actorName(item, ownName)
+    const senderName = pending ? ownName : senderLabel(item, remarks)
 
     if (rich && isControlPayload(rich)) {
       const target = bySeq.get(rich.targetSeq)
@@ -252,7 +290,10 @@ export function projectTimeline(
       } else if (rich.kind === 'pin') {
         target.pinned = rich.pinned
       } else if (rich.kind === 'recall') {
-        if (senderId === target.senderId) {
+        const original = target.raw
+        if (!pending && !('status' in original) && (
+          item.account && original.account ? item.account === original.account : item.device === original.device
+        )) {
           target.recalled = true
           target.pinned = false
         }
@@ -321,6 +362,11 @@ export function projectTimeline(
       grouped.set(option, voters)
     }
     target.pollVotes = grouped
+  }
+
+  for (const msg of messages) {
+    const sender = msg.replyTo && bySeq.get(msg.replyTo.seq)?.senderName
+    if (sender && msg.replyTo) msg.replyTo = { ...msg.replyTo, sender }
   }
 
   const media: ProjectedMediaItem[] = []

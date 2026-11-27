@@ -1,8 +1,8 @@
-# LIM v1 协议草案
+# LIM v1 协议规范
 
-独立服务与嵌入调用共享提交与补齐语义。已实现宿主可读会话的二进制 HTTP 发送、分页与长轮询。设备使用 `Authorization: Bearer <token>`，建群、成员管理、会话目录和设备撤销使用 [HTTP JSON-RPC 2.0](rpc.md)。两个入口共享幂等键和会话序号。
+独立服务与嵌入调用共享提交与补齐语义。已实现 `host` 与 `mls` 会话的二进制 HTTP 收发与事件页读取、按会话唤醒的长轮询、鉴权 WebSocket（子协议 `lim.v1`）、MLS 身份与 KeyPackage 目录、分块媒体上传与按需 Range 下载，以及 WebRTC 语音通话信令与 ICE 凭据。设备使用 `Authorization: Bearer <token>`，账号、通讯录、设备与旧版宿主管理使用 [HTTP JSON-RPC 2.0](rpc.md)。所有入口共享幂等键和会话序号。
 
-WebSocket 子协议 `lim.v1`、MLS 控制面和下表中标注为计划的路由属于后续协议。当前服务只监听 IPv4 回环，部署与凭据配置见 [JSON-RPC 启动说明](rpc.md#启动)。
+当前服务只监听 IPv4 回环，由同机反向代理终止 TLS，部署与凭据配置见 [JSON-RPC 启动说明](rpc.md#启动)。语音消息加密附件、WebRTC 通话信令与通讯录详情见 [语音消息、通话与通讯录设计](voice-and-contacts.md)。
 
 ## 字段与记录
 
@@ -36,18 +36,22 @@ WebSocket 子协议 `lim.v1`、MLS 控制面和下表中标注为计划的路由
 
 | 操作 | 输入 | 成功结果 |
 | --- | --- | --- |
-| `POST /v1/conversations`（计划） | 已认证创建者、幂等键、成员和模式；MLS 另附初始公开材料与逐设备 Welcome | 新会话 ID、模式、起始游标 |
-| `POST /v1/conversations/{id}/messages` | `application/vnd.lim.record`，包含 JSON 头和原始正文 | HTTP 200 JSON `message.accepted`，首次与重试均含原序号 |
-| `GET /v1/conversations/{id}/events?after_seq=41&up_to=48` | 排除下界，可选固定上界；HTTP 头 `LIM-Generation` 必填 | 二进制事件页 |
-| `GET /v1/conversations/{id}/wait?after_seq=48` | 当前已同步序号，HTTP 头 `LIM-Generation` 必填 | HTTP 200 JSON `sync.hint` 或 204 等待超时 |
-| `GET /v1/sync/catalog`（计划） | 代次与可选目录游标 | 首次返回设备可见会话、加入下界、各房间高水位和目录游标；增量返回成员/设备可见性变化 |
-| WS text `subscribe` / `unsubscribe`（计划） | 认证后、带代次的会话集合，每连接至多 64 项 | 复查成员权限后确认；在线 `sync.hint` 含代次、会话、高水位 |
-| `POST /v1/conversations/{id}/commits`、`GET /v1/conversations/{id}/welcome`（计划） | MLS 成员变更、预期 epoch 或设备身份 | 原子写入控制事件并分发设备专属 Welcome |
+| `POST /v1/conversations` | 已认证创建者、`client_create_key`、成员和 `profile`（默认 `mls`，可选 `host`）；MLS 另附 `group_instance_id` 与逐设备 Welcome | 新会话摘要（含 `profile`、`group_instance_id`、`epoch`、`rekey_required`） |
+| `POST /v1/conversations/{id}/messages` | `application/vnd.lim.record`，包含 JSON 头和原始正文（支持 `host` 与 `mls`） | HTTP 200 JSON `message.accepted`，首次与重试均含原序号 |
+| `GET /v1/conversations/{id}/events?after_seq=41&up_to=48` | 排除下界，可选固定上界；HTTP 头 `LIM-Generation` 必填 | 二进制事件页（含 `event.message` 与 `event.mls_commit`） |
+| `GET /v1/conversations/{id}/wait?after_seq=48` | 当前已同步序号，HTTP 头 `LIM-Generation` 必填（支持最多 256 并发等待，按会话事件驱动唤醒） | HTTP 200 JSON `sync.hint` 或 204 等待超时 |
+| `GET /v1/sync/catalog` | HTTP 头 `LIM-Generation` | 返回设备可见会话目录（含模式、加入下界、高水位、MLS 元数据）与目录游标 |
+| `GET /v1/ws`（子协议 `lim.v1`） | 挑战认证后发送 `subscribe` / `unsubscribe`（每连接至多 64 项）、`ping` 与 `call.*` 临时信令 | 在线合并推送 `sync.hint`、`catalog.changed` 与 `call.*` 信令；慢连接超限关闭 |
+| `POST /v1/identity`、`GET /v1/accounts/{id}/identity` | 账号身份根公钥与设备授权证书链 | 登记或查询目标账号的身份公钥与设备证书列表 |
+| `POST /v1/key-packages`、`POST /v1/key-packages/claim` | 一次性 KeyPackage 上传或按账号领取 | 原子入库（每设备最多 64 个）或一次性发放不重领 |
+| `POST /v1/conversations/{id}/commits`、`GET /v1/conversations/{id}/welcome` | MLS 成员/换钥变更（带 `expected_epoch`）或查询本设备 Welcome | 原子写入 `event.mls_commit`、推进 epoch、发布 Welcome 并解除 `rekey_required` |
+| `POST /v1/conversations/{id}/media`、`/media-uploads*`、`GET .../media/{media_id}` | 单次上传（≤512 KiB）、分块上传（总上限 20 MiB）与按需 Range 下载 | 媒体元数据或 `200`/`206` 媒体字节流（严格白名单 `inline`，SVG 强制 `attachment`） |
+| `GET /v1/rtc/ice-servers` | HTTP 头 `LIM-Generation` | 返回 STUN 配置与 coturn 兼容的短期 HMAC-SHA1 TURN 凭据 |
 | `GET /health/live`、`GET /health/ready` | 本地管理监听 | 进程存活、数据库与接单状态 |
 
-当前 HTTP 服务每次请求校验设备绑定的访问凭据，设备令牌由服务配置提供。计划中的账号与设备登记、令牌刷新、KeyPackage 上传及一次性领取见[信任设计](security.md)。
+当前 HTTP 与 WebSocket 服务均校验动态账号访问令牌或静态设备令牌，账号与设备登记、令牌轮换、KeyPackage 上传与一次性领取已落地，详见 [信任设计](security.md)。
 
-计划中的 WebSocket 先接收一次性挑战，再提交 `session.authenticate`，通过后得到 `session.ready` 与当前代次。未认证连接最多保留 5 秒及两个控制帧。默认 30 秒 ping，60 秒无响应关闭。
+WebSocket 建连后先检查 Origin 并下发一次性 `session.challenge`，客户端在 5 秒且最多 2 帧内提交 `session.authenticate`，通过后得到 `session.ready` 与当前代次。支持 `ping`/`pong`，60 秒无活动关闭。每连接待发提示上限 32 条或 32 KiB，全局 2 MiB，慢连接自动回收。
 
 回执示例：`{"v":1,"type":"message.accepted","request_id":"r42","recovery_generation":"01900000-0000-4000-8000-000000000004","conversation_id":"01900000-0000-4000-8000-000000000001","conversation_seq":"42","replayed":false}`。
 
@@ -64,7 +68,7 @@ WebSocket 子协议 `lim.v1`、MLS 控制面和下表中标注为计划的路由
 
 客户端先拉取事件页，再以最后已持久化的序号调用 `/wait`。响应 200 包含 `type: "sync.hint"`、会话 ID、恢复代次及当前 `up_to`，收到后继续拉取事件。5 秒内无变更返回 204，两种成功响应都带 `LIM-Generation` 和 `LIM-Up-To`。收到 204 后可以复用原游标发起下一次等待。
 
-服务每次准备返回提示时复查权限和保留边界。被移除的设备收到 404，已撤销设备收到 401，过期游标收到 410 及当前下界。最多 16 个并发等待，请求过载返回 503 和 `Retry-After`。等待计时在网络线程挂起，数据库工作线程仅执行短检查。本进程提交后通常在下一次 100 ms 检查点唤醒等待者，外部写入由每秒的数据库检查发现。
+服务每次准备返回提示时复查权限和保留边界。被移除的设备收到 404，已撤销设备收到 401，过期游标收到 410 及当前下界。最多 256 个并发等待，请求过载返回 503 和 `Retry-After`。等待计时在网络线程挂起，数据库工作线程仅执行短检查。本进程提交后由按会话 `NotificationHub` 立即唤醒对应会话的等待者，外部写入由周期检查发现。
 
 ## 补齐和订阅
 

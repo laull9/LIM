@@ -1,6 +1,6 @@
 # LIM 加密与信任设计
 
-> **实现状态（2026-11）**：本文件主要描述 MLS 目标设计。当前交付的账号版只实现 `host` 宿主可读会话、账号认证、设备目录和可靠投递；服务端仍可读取正文。MLS 身份根、设备证书链、KeyPackage、Welcome、Commit、群换钥和加密状态持久化均未实现。客户端保留的账号密码、令牌缓存与消息缓存不是端到端加密材料。
+> **实现状态（2026-11）**：服务端已落地 MLS Delivery Service、身份根与设备证书目录、一次性 KeyPackage 目录、MLS 建群/Welcome/Commit/epoch 校验、设备撤销触发 `rekey_required` 冻结与移除解除、鉴权 WebSocket（`lim.v1`）以及 Origin 检查。Web 客户端已固定接入标准 RFC 9420 实现 `ts-mls@1.6.4`（MIT 许可），落地端到端加密聊天、本地状态持久化、密钥轮换、三种身份核验状态展示以及基于 WebCrypto AES-256-GCM 的 MLS 端到端加密附件盲上传。公开发布前仍待完成独立第三方安全审查、跨 MLS 实现互操作验证，以及 Web 端生产环境的 `HttpOnly` Cookie / BFF 鉴权迁移。
 
 ## 会话模式与宿主授权
 

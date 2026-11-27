@@ -1,9 +1,9 @@
 import {
   AtSign, BarChart3, Bell, Bold, Code, CornerUpLeft, FileText, FileUp, Film,
   Image as ImageIcon, Italic, Loader2, LocateFixed, MapPin, Mic, Paperclip, Plus,
-  SendHorizontal, Smile, Trash2, X,
+  SendHorizontal, Smile, Square, Trash2, X,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ClipboardEvent, DragEvent, KeyboardEvent } from 'react'
 import styles from './Composer.module.css'
 import { Button } from './ui/button'
@@ -15,13 +15,18 @@ import { Input } from './ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import { useChat } from '../chat/chat-context'
-import { avatarInitials, roomColor, roomTitle } from '../chat/naming'
+import { accountLabel, avatarInitials, contactName, roomColor, roomTitle, senderLabel } from '../chat/naming'
 import { explain, MAX_MEDIA_BYTES } from '../chat/protocol'
 import {
   EMOJI_SET, fileExtension, formatBytes, formatDuration, summarizeProjected,
 } from '../chat/rich-message'
 import type { MediaRef, ReplyRef } from '../chat/rich-message'
 import { roomKey } from '../chat/storage'
+import { ENCRYPTED_MEDIA_OVERHEAD } from '../chat/encrypted-media'
+import { uploadChatMedia } from '../chat/media'
+import { claimVoicePlayback, releaseVoicePlayback } from '../chat/voice-focus'
+import { voiceExtension } from '../chat/voice-format'
+import { useVoiceRecorder } from '../chat/voice-recorder'
 
 const MAX_BYTES = 65_536
 const EMOJI_TABS = Object.keys(EMOJI_SET)
@@ -42,32 +47,23 @@ function readDraft(key: string) {
   }
 }
 
-function pickAudioMime() {
-  if (typeof MediaRecorder === 'undefined') return ''
-  for (const candidate of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']) {
-    if (MediaRecorder.isTypeSupported(candidate)) return candidate
-  }
-  return ''
-}
-
-function normalizeWaveform(samples: number[], bars = 32) {
-  if (samples.length === 0) {
-    return Array.from({ length: bars }, (_, i) => {
-      const env = Math.sin(((i + 0.5) / bars) * Math.PI)
-      return Number(Math.max(0.18, Math.min(0.95, 0.25 + env * 0.55)).toFixed(2))
-    })
-  }
-  const out: number[] = []
-  const step = samples.length / bars
-  for (let i = 0; i < bars; i += 1) {
-    const start = Math.floor(i * step)
-    const end = Math.max(start + 1, Math.floor((i + 1) * step))
-    let sum = 0
-    for (let j = start; j < end && j < samples.length; j += 1) sum += samples[j]
-    const avg = sum / Math.max(1, end - start)
-    out.push(Number(Math.max(0.14, Math.min(1, avg)).toFixed(2)))
-  }
-  return out
+function VoicePreview({ url }: { url: string }) {
+  const audio = useRef<HTMLAudioElement>(null)
+  const pause = useCallback(() => audio.current?.pause(), [])
+  useEffect(() => () => releaseVoicePlayback(pause), [pause])
+  return (
+    <audio
+      ref={audio}
+      src={url}
+      controls
+      preload="metadata"
+      aria-label="试听录音"
+      className="min-w-0 flex-1"
+      onPlay={() => claimVoicePlayback(pause)}
+      onPause={() => releaseVoicePlayback(pause)}
+      onEnded={() => releaseVoicePlayback(pause)}
+    />
+  )
 }
 
 function ToolButton({ label, onClick, disabled, children }: {
@@ -91,8 +87,9 @@ function ToolButton({ label, onClick, disabled, children }: {
 export function Composer() {
   const {
     client, active, identity, timelineReady, status, enterToSend,
-    replyTo, setReplyTo, send, sendRich,
+    replyTo, setReplyTo, send, sendRich, sendIssue, remarks,
   } = useChat()
+  const canAttach = Boolean(active && active.kind !== 'system')
   const roomId = active?.conversation_id ?? ''
   const key = active ? `lim.draft.${roomKey(identity, roomId)}` : ''
   const [value, setValue] = useState(() => readDraft(key))
@@ -104,18 +101,10 @@ export function Composer() {
   const [busy, setBusy] = useState(false)
   const [issue, setIssue] = useState('')
 
-  // 语音录制状态
-  const [recording, setRecording] = useState(false)
-  const [recSec, setRecSec] = useState(0)
-  const [liveBars, setLiveBars] = useState<number[]>(() => Array.from({ length: 28 }, () => 0.25))
-  const recorderRef = useRef<MediaRecorder | null>(null)
-  const streamRef = useRef<MediaStream | null>(null)
-  const audioCtxRef = useRef<AudioContext | null>(null)
-  const samplesRef = useRef<number[]>([])
-  const chunksRef = useRef<Blob[]>([])
-  const recStartRef = useRef(0)
-  const sampleTimerRef = useRef<number | null>(null)
-  const cancelledRecRef = useRef(false)
+  const voiceRecorder = useVoiceRecorder()
+  const voiceState = voiceRecorder.state
+  const voiceActive = voiceState.phase !== 'idle'
+  const mediaLimit = MAX_MEDIA_BYTES - (active?.profile === 'mls' ? ENCRYPTED_MEDIA_OVERHEAD : 0)
 
   // 富消息弹窗状态
   const [modal, setModal] = useState<ModalKind>('none')
@@ -138,7 +127,7 @@ export function Composer() {
   const bytes = new TextEncoder().encode(value).length
   const oversized = bytes > MAX_BYTES
   const hasContent = Boolean(value.trim()) || Boolean(attachment)
-  const canSend = timelineReady && Boolean(active) && active?.kind !== 'system' && !busy && !oversized && hasContent
+  const canSend = timelineReady && Boolean(active) && active?.kind !== 'system' && !busy && !voiceActive && !sendIssue && !oversized && hasContent
 
   const members = (active?.members ?? []).filter((member) => member.account !== identity.account)
 
@@ -163,14 +152,6 @@ export function Composer() {
     if (replyTo) area.current?.focus()
   }, [replyTo])
 
-  useEffect(() => {
-    if (!recording) return
-    const timer = window.setInterval(() => {
-      setRecSec(Math.floor((Date.now() - recStartRef.current) / 1000))
-    }, 300)
-    return () => window.clearInterval(timer)
-  }, [recording])
-
   function cleanupAttachment(current: DraftAttachment | null) {
     if (!current) return
     if (current.kind === 'images') {
@@ -187,34 +168,17 @@ export function Composer() {
     })
   }
 
-  function teardownRecorder() {
-    if (sampleTimerRef.current !== null) {
-      window.clearInterval(sampleTimerRef.current)
-      sampleTimerRef.current = null
-    }
-    streamRef.current?.getTracks().forEach((track) => track.stop())
-    streamRef.current = null
-    if (audioCtxRef.current) {
-      void audioCtxRef.current.close().catch(() => {})
-      audioCtxRef.current = null
-    }
-    recorderRef.current = null
-  }
-
-  useEffect(() => () => {
-    teardownRecorder()
-  }, [])
-
   function currentReplyRef(): ReplyRef | undefined {
     if (!replyTo?.seq) return undefined
     return {
       seq: replyTo.seq,
-      sender: replyTo.senderName,
+      sender: 'status' in replyTo.raw ? accountLabel(identity) : senderLabel(replyTo.raw),
       preview: summarizeProjected(replyTo).slice(0, 80),
     }
   }
 
   function stageFiles(fileList: FileList | File[], preferred?: 'image' | 'video' | 'file') {
+    if (!canAttach || busy || voiceActive) return
     const list = Array.from(fileList)
     if (list.length === 0) return
     for (const file of list) {
@@ -222,8 +186,9 @@ export function Composer() {
         setIssue(`文件「${file.name}」为空，无法发送。`)
         return
       }
-      if (file.size > MAX_MEDIA_BYTES) {
-        setIssue(`「${file.name}」超过 20 MB 上限。`)
+      if (file.size > mediaLimit) {
+        const limit = active?.profile === 'mls' ? '20 MB 上限（含 16 字节加密开销）' : '20 MB 上限'
+        setIssue(`「${file.name}」超过${limit}。`)
         return
       }
     }
@@ -257,23 +222,21 @@ export function Composer() {
         return
       }
 
+      if (!canAttach) return
       const signal = new AbortController().signal
       const reply = currentReplyRef()
+      const upload = (
+        blob: Blob, name: string, mime: string, onProgress: (percent: number) => void = setUploadProgress,
+      ) =>
+        uploadChatMedia(client, identity.generation, active, blob, name, mime, signal, onProgress)
       if (attachment.kind === 'images') {
         const uploaded: MediaRef[] = []
         for (let i = 0; i < attachment.files.length; i += 1) {
           const file = attachment.files[i].file
-          const meta = await client.uploadMedia(
-            identity.generation, roomId, file, file.name || `photo-${i + 1}.png`,
-            file.type || 'image/png', signal,
+          uploaded.push(await upload(
+            file, file.name || `photo-${i + 1}.png`, file.type || 'image/png',
             (pct) => setUploadProgress(Math.round(((i + pct / 100) / attachment.files.length) * 100)),
-          )
-          uploaded.push({
-            mediaId: meta.media_id,
-            mime: meta.mime_type,
-            name: meta.filename || file.name,
-            size: meta.size,
-          })
+          ))
         }
         await sendRich({
           v: 1,
@@ -285,42 +248,23 @@ export function Composer() {
         })
       } else if (attachment.kind === 'video') {
         const file = attachment.file
-        const meta = await client.uploadMedia(
-          identity.generation, roomId, file, file.name || 'video.mp4',
-          file.type || 'video/mp4', signal,
-          (pct) => setUploadProgress(pct),
-        )
+        const video = await upload(file, file.name || 'video.mp4', file.type || 'video/mp4')
         await sendRich({
           v: 1,
           lim_msg: true,
           kind: 'video',
-          video: {
-            mediaId: meta.media_id,
-            mime: meta.mime_type,
-            name: meta.filename || file.name,
-            size: meta.size,
-          },
+          video,
           ...(text ? { text } : {}),
           ...(reply ? { replyTo: reply } : {}),
         })
       } else {
         const file = attachment.file
-        const meta = await client.uploadMedia(
-          identity.generation, roomId, file, file.name || 'file',
-          file.type || 'application/octet-stream', signal,
-          (pct) => setUploadProgress(pct),
-        )
+        const media = await upload(file, file.name || 'file', file.type || 'application/octet-stream')
         await sendRich({
           v: 1,
           lim_msg: true,
           kind: 'file',
-          file: {
-            mediaId: meta.media_id,
-            mime: meta.mime_type,
-            name: meta.filename || file.name,
-            size: meta.size,
-            ext: fileExtension(file.name, meta.mime_type),
-          },
+          file: { ...media, ext: fileExtension(media.name, media.mime) },
           ...(text ? { text } : {}),
           ...(reply ? { replyTo: reply } : {}),
         })
@@ -336,110 +280,31 @@ export function Composer() {
     }
   }
 
-  async function startRecording() {
-    if (!active || busy) return
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setIssue('当前浏览器不支持麦克风录音，请使用现代浏览器或 HTTPS / localhost 访问。')
-      return
-    }
+  async function submitVoice() {
+    if (!active || !timelineReady || busy || sendIssue || voiceState.phase !== 'preview') return
+    const { blob, codec, duration, waveform } = voiceState.draft
+    const filename = `voice-${Date.now()}.${voiceExtension(blob.type)}`
+    setBusy(true)
     setIssue('')
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      streamRef.current = stream
-      const mimeType = pickAudioMime()
-      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
-      recorderRef.current = recorder
-      chunksRef.current = []
-      samplesRef.current = []
-      cancelledRecRef.current = false
-      recStartRef.current = Date.now()
-
-      try {
-        const AudioCtor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-        const ctx = new AudioCtor()
-        audioCtxRef.current = ctx
-        const source = ctx.createMediaStreamSource(stream)
-        const analyser = ctx.createAnalyser()
-        analyser.fftSize = 256
-        source.connect(analyser)
-        const data = new Uint8Array(analyser.frequencyBinCount)
-        sampleTimerRef.current = window.setInterval(() => {
-          analyser.getByteTimeDomainData(data)
-          let sum = 0
-          for (let i = 0; i < data.length; i += 1) {
-            const norm = (data[i] - 128) / 128
-            sum += norm * norm
-          }
-          const rms = Math.sqrt(sum / data.length)
-          const level = Math.max(0.14, Math.min(1, rms * 3.8 + 0.14))
-          samplesRef.current.push(level)
-          setLiveBars((prev) => [...prev.slice(1), level])
-        }, 90)
-      } catch {
-        // AudioContext 受限时退回平稳波形。
-      }
-
-      recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) chunksRef.current.push(event.data)
-      }
-      recorder.onstop = () => {
-        const duration = Math.max(1, Math.round((Date.now() - recStartRef.current) / 1000))
-        const waveform = normalizeWaveform(samplesRef.current, 32)
-        const mime = recorder.mimeType || mimeType || 'audio/webm'
-        const blob = new Blob(chunksRef.current, { type: mime })
-        teardownRecorder()
-        setRecording(false)
-        if (cancelledRecRef.current || blob.size === 0) return
-
-        setBusy(true)
-        setIssue('')
-        void (async () => {
-          try {
-            const ext = mime.includes('mp4') ? 'm4a' : mime.includes('ogg') ? 'ogg' : 'webm'
-            const meta = await client.uploadMedia(
-              identity.generation, roomId, blob, `voice-${Date.now()}.${ext}`, mime,
-              new AbortController().signal, (pct) => setUploadProgress(pct),
-            )
-            const reply = currentReplyRef()
-            await sendRich({
-              v: 1,
-              lim_msg: true,
-              kind: 'voice',
-              voice: { mediaId: meta.media_id, mime: meta.mime_type, duration, waveform },
-              ...(reply ? { replyTo: reply } : {}),
-            })
-          } catch (error) {
-            setIssue(explain(error))
-          } finally {
-            setUploadProgress(null)
-            setBusy(false)
-          }
-        })()
-      }
-
-      recorder.start(250)
-      setRecSec(0)
-      setRecording(true)
-    } catch {
-      teardownRecorder()
-      setIssue('无法访问麦克风，请检查浏览器权限设置。')
-    }
-  }
-
-  function cancelRecording() {
-    cancelledRecRef.current = true
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      recorderRef.current.stop()
-    } else {
-      teardownRecorder()
-      setRecording(false)
-    }
-  }
-
-  function finishRecording() {
-    cancelledRecRef.current = false
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      recorderRef.current.stop()
+      const voice = await uploadChatMedia(
+        client, identity.generation, active, blob, filename, blob.type,
+        new AbortController().signal, setUploadProgress,
+      )
+      const reply = currentReplyRef()
+      await sendRich({
+        v: 1,
+        lim_msg: true,
+        kind: 'voice',
+        voice: { ...voice, codec, duration, waveform },
+        ...(reply ? { replyTo: reply } : {}),
+      })
+      voiceRecorder.discard()
+    } catch (error) {
+      setIssue(explain(error))
+    } finally {
+      setUploadProgress(null)
+      setBusy(false)
     }
   }
 
@@ -605,7 +470,7 @@ export function Composer() {
   return (
     <div
       className={styles.wrap}
-      onDragOver={(event) => { event.preventDefault(); setDragging(true) }}
+      onDragOver={(event) => { event.preventDefault(); if (canAttach && !busy && !voiceActive) setDragging(true) }}
       onDragLeave={() => setDragging(false)}
       onDrop={onDrop}
     >
@@ -705,33 +570,46 @@ export function Composer() {
           </div>
         )}
 
-        {recording ? (
+        {voiceState.phase === 'recording' ? (
           <div className={styles.recording}>
-            <span className={styles.recDot} />
-            <span className="w-12 text-sm font-extrabold tabular-nums">
-              {formatDuration(recSec)}
+            <span className={styles.recDot} aria-hidden="true" />
+            <span className="text-sm font-extrabold tabular-nums" aria-label="剩余录音时间">
+              {formatDuration(voiceState.remaining)}
             </span>
             <div className={styles.recWave} aria-hidden="true">
-              {liveBars.map((level, index) => (
+              {voiceState.bars.map((level, index) => (
                 <i key={index} style={{ height: `${Math.round(level * 100)}%`, animation: 'none' }} />
               ))}
             </div>
-            <button
-              type="button"
-              className="grid size-9 place-items-center rounded-xl text-muted-foreground hover:bg-muted"
-              onClick={cancelRecording}
-              aria-label="取消录音"
-            >
-              <Trash2 size={16} />
+            <ToolButton label="丢弃录音" onClick={voiceRecorder.discard}><Trash2 size={16} /></ToolButton>
+            <button type="button" className={styles.send} onClick={voiceRecorder.stop}>
+              <Square size={14} /> 停止录音
             </button>
+          </div>
+        ) : voiceState.phase === 'preview' ? (
+          <div className={`${styles.recording} flex-wrap`}>
+            <VoicePreview url={voiceState.draft.url} />
+            <ToolButton label="丢弃录音" disabled={busy} onClick={() => {
+              voiceRecorder.discard()
+              setIssue('')
+            }}><Trash2 size={16} /></ToolButton>
             <button
               type="button"
               className={styles.send}
-              style={{ marginLeft: 0 }}
-              onClick={finishRecording}
+              disabled={busy || !timelineReady || Boolean(sendIssue)}
+              onClick={() => void submitVoice()}
             >
-              <SendHorizontal size={15} /> 发送语音
+              {busy ? <Loader2 size={15} className="animate-spin" /> : <SendHorizontal size={15} />}
+              {busy ? '发送中' : '发送语音'}
             </button>
+          </div>
+        ) : voiceState.phase === 'requesting' || voiceState.phase === 'stopping' ? (
+          <div className={styles.recording}>
+            <span className="inline-flex flex-1 items-center gap-2 text-sm" role="status">
+              <Loader2 size={16} className="animate-spin" />
+              {voiceState.phase === 'requesting' ? '正在请求麦克风权限…' : '正在准备试听…'}
+            </span>
+            <ToolButton label="取消录音" onClick={voiceRecorder.discard}><X size={16} /></ToolButton>
           </div>
         ) : (
           <>
@@ -745,7 +623,7 @@ export function Composer() {
               placeholder={active
                 ? attachment ? '添加图片/媒体说明（可选）…'
                   : active.kind === 'self' ? '记点什么，或拖拽照片、视频、文件到这里…'
-                    : `发消息到 ${roomTitle(active, identity.account)}…`
+                    : `发消息到 ${roomTitle(active, identity.account, remarks)}…`
                 : '选择一个会话开始对话'}
               disabled={!timelineReady || !active || busy}
               onChange={(event) => { setValue(event.target.value); setIssue('') }}
@@ -809,13 +687,13 @@ export function Composer() {
                 </Tooltip>
                 <DropdownMenuContent side="top" align="start" className="w-44">
                   <DropdownMenuLabel>媒体与文件</DropdownMenuLabel>
-                  <DropdownMenuItem onSelect={() => imageInput.current?.click()}>
+                  <DropdownMenuItem disabled={!canAttach} onSelect={() => imageInput.current?.click()}>
                     <ImageIcon /> 照片（最多 4 张）
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => videoInput.current?.click()}>
+                  <DropdownMenuItem disabled={!canAttach} onSelect={() => videoInput.current?.click()}>
                     <Film /> 视频
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => fileInput.current?.click()}>
+                  <DropdownMenuItem disabled={!canAttach} onSelect={() => fileInput.current?.click()}>
                     <FileUp /> 文件
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
@@ -833,9 +711,9 @@ export function Composer() {
               </DropdownMenu>
 
               {/* 快捷选图 */}
-              <ToolButton label="分享照片" onClick={() => imageInput.current?.click()} disabled={busy}>
+              {canAttach && <ToolButton label="分享照片" onClick={() => imageInput.current?.click()} disabled={busy}>
                 <ImageIcon size={18} />
-              </ToolButton>
+              </ToolButton>}
 
               {/* 提及成员 */}
               {members.length > 0 && (
@@ -869,9 +747,9 @@ export function Composer() {
                           className="grid size-6 shrink-0 place-items-center rounded-full text-[10px] font-extrabold text-white"
                           style={{ background: roomColor(member.account) }}
                         >
-                          {avatarInitials(member.display_name || member.username)}
+                          {avatarInitials(contactName(member, remarks))}
                         </span>
-                        <span className="truncate text-xs font-bold">{member.display_name}</span>
+                        <span className="truncate text-xs font-bold">{contactName(member, remarks)}</span>
                         <span className="ml-auto text-[11px] text-muted-foreground">@{member.username}</span>
                       </button>
                     ))}
@@ -886,7 +764,7 @@ export function Composer() {
                 <ToolButton label="行内代码" onClick={() => insert('code', '`')}><Code size={16} /></ToolButton>
               </div>
 
-              {hasContent || busy ? (
+              {hasContent || busy || !canAttach ? (
                 <button className={styles.send} onClick={() => void submit()} disabled={!canSend} type="button">
                   {busy ? <Loader2 size={15} className="animate-spin" /> : <SendHorizontal size={15} />}
                   {busy ? '发送中' : status.state === 'offline' ? '排队' : '发送'}
@@ -897,7 +775,7 @@ export function Composer() {
                     <button
                       className={`${styles.tool} ml-auto`}
                       style={{ color: 'var(--coral)' }}
-                      onClick={() => void startRecording()}
+                      onClick={() => { setIssue(''); void voiceRecorder.start() }}
                       disabled={!timelineReady || !active}
                       aria-label="录制语音消息"
                       type="button"
@@ -914,12 +792,12 @@ export function Composer() {
       </div>
 
       <div className={styles.hint}>
-        <span data-error={oversized || Boolean(issue)}>
-          {issue || (oversized ? '正文超过 64 KiB，无法发送。' : status.state === 'offline' ? '离线消息会排队，联网后自动发送。' : (
+        <span data-error={oversized || Boolean(issue || voiceRecorder.recordingError || sendIssue)}>
+          {issue || voiceRecorder.recordingError || sendIssue || (oversized ? '正文超过 64 KiB，无法发送。' : status.state === 'offline' ? '离线消息会排队，联网后自动发送。' : (
             <>
               {enterToSend ? <><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</>
                 : <><kbd>Ctrl/⌘</kbd>+<kbd>Enter</kbd> 发送 · <kbd>Enter</kbd> 换行</>}
-              {' · '}支持拖拽或粘贴照片/视频/文件
+              {canAttach && ' · 支持拖拽或粘贴照片/视频/文件'}
             </>
           ))}
         </span>

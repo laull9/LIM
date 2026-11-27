@@ -1,12 +1,12 @@
 # LIM
 
-LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。当前账号版已贯通注册、登录、刷新恢复、自动设备登记、用户查找、私聊/小群创建、宿主可读文字收发、离线缓存和跨会话待发投递。消息仍为 `host`/宿主可读模式，MLS 端到端加密尚未实现。存储使用 SQLite 文件或 PostgreSQL，两种后端共享有序事件日志、幂等重试、补齐、恢复代次和保留期契约；`lim-server` 提供 JSON-RPC 2.0、二进制 HTTP 和长轮询。WebSocket 仍为后续路线。
+LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。当前已贯通账号注册/登录、令牌轮换、自动设备登记、完整通讯录（好友申请、备注/分组/星标、拉黑与隐私策略）、私聊/小群创建、默认 MLS 端到端加密聊天（基于 RFC 9420 `ts-mls@1.6.4` 与客户端 AES-256-GCM 加密附件）与宿主可读 (`host`) 模式、语音消息增强与 WebRTC 1v1 语音通话信令。存储使用 SQLite 文件或 PostgreSQL（Schema v5，支持 v1–v4 自动迁移），双库共享有序事件日志、幂等重试、补齐、恢复代次与保留期契约；`lim-server` 提供 JSON-RPC 2.0、二进制 HTTP、按会话唤醒长轮询、鉴权 WebSocket (`lim.v1`) 与按需 Range 媒体传输。
 
 | xmake 目标 | 模块 | 职责 |
 | --- | --- | --- |
 | `lim_core` | `lim.chat`、`lim.frame` | 发送与补齐接口、值类型、有界二进制拆帧 |
 | `lim_storage` | `lim.storage` | 运行时选择 SQLite 或 PostgreSQL，初始化存储并实现 `Chat` 与可信宿主管理 |
-| `lim-server` | 独立服务 | JSON-RPC 2.0、二进制 HTTP 和长轮询 |
+| `lim-server` | 独立服务 | JSON-RPC 2.0、二进制 HTTP、长轮询、WebSocket (`lim.v1`)、MLS 目录/投递与 WebRTC 信令 |
 | `lim_frame_test`、`lim_storage_test` | 测试入口 | 拆帧单测与两种真实数据库的共享契约测试 |
 
 ## 构建与测试
@@ -84,7 +84,7 @@ xmake project -k compile_commands --lsp=clangd build/ide
 
 [LIM Web demo](web/README.md#启动双端-demo) 用临时 SQLite 数据库注册两个演示账号、登录并自动登记设备，在两个隔离浏览器上下文中完成收发。也可以连接现有服务；受控设备令牌入口仍然保留。
 
-当前账号密码由 OpenSSL scrypt 保存，访问/刷新令牌只保存 SHA-256 摘要并支持轮换、注销和设备撤销。服务端仍可读取 `host` 会话正文，不能把它当作端到端加密使用；[MLS 设计](docs/security.md)尚未落地。
+当前账号密码由 OpenSSL scrypt（独立双线程 CPU 池）保存，访问/刷新令牌只保存 SHA-256 摘要并支持轮换、注销和设备撤销。默认支持 MLS 端到端加密（[MLS 设计](docs/security.md)），服务端作为 Delivery Service 与 Key Directory，仅 `host` 模式会话可由服务端读取正文。
 
 ## 首版 demo
 
@@ -152,5 +152,6 @@ lim::Result<lim::Receipt> send_reply(lim::Chat& chat, const lim::Session& sessio
 - [双库备份与恢复](docs/recovery.md)
 - [回环性能基准](benchmarks/README.md)
 - [加密与信任设计](docs/security.md)
+- [语音消息、通话与通讯录设计](docs/voice-and-contacts.md)
 - [实施与验收](docs/roadmap.md)
 - [工程约定](AGENTS.md)

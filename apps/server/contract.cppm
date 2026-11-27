@@ -101,7 +101,7 @@ std::string_view content_type(const MessageFormat& format) {
             return "application/octet-stream";
         }
     }
-    return {};
+    return "mls";
 }
 
 } // namespace lim::server

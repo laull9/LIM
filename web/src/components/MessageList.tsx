@@ -4,6 +4,7 @@ import type { VirtuosoHandle } from 'react-virtuoso'
 import { ArrowDown, Loader2 } from 'lucide-react'
 import styles from './Message.module.css'
 import { MessageBubble } from './MessageBubble'
+import { VoicePlaybackScope } from './VoicePlayer'
 import { WaveLine } from './WaveDecor'
 import { useChat } from '../chat/chat-context'
 import { formatDayDivider, sameCalendarDay } from '../chat/rich-message'
@@ -99,6 +100,7 @@ export function MessageList() {
 
   return (
     <div className={styles.canvas}>
+      <VoicePlaybackScope />
       {status.state === 'offline' && (
         <div className="pointer-events-none absolute left-1/2 top-2 z-10 -translate-x-1/2 rounded-full border border-border bg-card/90 px-3 py-1 text-[11px] font-bold text-muted-foreground shadow-sm">
           离线 · 正在显示本机缓存

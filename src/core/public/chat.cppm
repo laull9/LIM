@@ -72,6 +72,7 @@ struct Event {
     Id sender_account;
     std::string username;
     std::string display_name;
+    Sequence created_at = 0;
 };
 
 struct Page {
