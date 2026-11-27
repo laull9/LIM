@@ -122,6 +122,40 @@ struct StoredAccount {
     std::string password_hash;
 };
 
+// Private login aliases use a single canonical spelling on both database backends.
+[[nodiscard]] std::optional<std::string> normalized_email(std::string_view input);
+
+struct LoginMethods {
+    std::string email;
+    std::string github_handle;
+    bool has_password;
+};
+
+// Exactly one source supplies the proof: a password-verified account or a GitHub subject.
+struct LoginProof {
+    std::optional<Id> account;
+    std::string issuer;
+    Sequence subject = 0;
+    std::string handle;
+};
+
+struct ReadReceipt {
+    Sequence seq;
+    bool advanced;
+};
+
+struct DeviceLogin {
+    Id login;
+    Id device;
+    std::string device_name;
+    Id credential;
+    SecretDigest access;
+    SecretDigest refresh;
+    Sequence now;
+    Sequence access_expires;
+    Sequence refresh_expires;
+};
+
 struct AuthContext {
     Session session;
     Id login;
@@ -151,6 +185,7 @@ struct ConversationSummary {
     std::optional<Id> group_instance_id = std::nullopt;
     Sequence epoch = 0;
     bool rekey_required = false;
+    Sequence read_seq = 0;
 };
 
 struct ConversationPage {
@@ -243,6 +278,15 @@ class Store : public Chat {
     [[nodiscard]] virtual Result<ConversationSummary> conversation_summary(const Session& session,
                                                                            Id conversation) = 0;
 
+    [[nodiscard]] virtual Result<LoginMethods> login_methods(const Session& session) = 0;
+    [[nodiscard]] virtual Result<void> set_login_email(const Session& session, std::string_view email) = 0;
+    [[nodiscard]] virtual Result<std::string> issue_login_ticket(const LoginProof& source, SecretDigest digest, Sequence now) = 0;
+    [[nodiscard]] virtual Result<AuthContext> login_with_ticket(SecretDigest digest, std::string_view issuer, Id new_account,
+                                              std::string_view username, const DeviceLogin& grant) = 0;
+    [[nodiscard]] virtual Result<void> link_github(const Session& session, SecretDigest digest, std::string_view issuer, Sequence now) = 0;
+    [[nodiscard]] virtual Result<void> unlink_github(const Session& session) = 0;
+    [[nodiscard]] virtual Result<ReadReceipt> mark_read(const Session& session, Id conversation,
+                                                        Sequence through) = 0;
     [[nodiscard]] virtual Result<StoredAccount> create_account(Id id, std::string_view username,
                                                                std::string_view display_name,
                                                                std::string_view password_hash) = 0;
@@ -321,7 +365,7 @@ class Store : public Chat {
         Id account, std::string_view username, std::string_view display_name,
         std::string_view password_hash, Id login, Id device, std::string_view device_name,
         Id credential, SecretDigest access_digest, SecretDigest refresh_digest, Sequence now,
-        Sequence access_expires, Sequence refresh_expires) = 0;
+        Sequence access_expires, Sequence refresh_expires, std::string_view email = {}) = 0;
 
     [[nodiscard]] virtual Result<DefaultRooms>
     ensure_default_conversations(Id account, Id self_conversation, Id system_conversation,

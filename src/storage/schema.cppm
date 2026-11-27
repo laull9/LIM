@@ -425,4 +425,38 @@ CREATE TABLE lim_account_prefs (
 ) @strict@;
 )SQL";
 
+inline constexpr char kMigrationV6[] = R"SQL(
+CREATE TABLE lim_login_email (
+    account BLOB PRIMARY KEY NOT NULL REFERENCES lim_account(id),
+    email TEXT NOT NULL UNIQUE
+) @strict@;
+CREATE TABLE lim_github_login (
+    issuer TEXT NOT NULL,
+    subject INTEGER NOT NULL CHECK (subject > 0),
+    handle TEXT NOT NULL,
+    account BLOB UNIQUE NOT NULL REFERENCES lim_account(id),
+    PRIMARY KEY (issuer, subject)
+) @strict@;
+CREATE TABLE lim_login_ticket (
+    digest BLOB PRIMARY KEY NOT NULL CHECK (length(digest) = 32),
+    account BLOB REFERENCES lim_account(id),
+    issuer TEXT NOT NULL, subject INTEGER NOT NULL, handle TEXT NOT NULL,
+    expires INTEGER NOT NULL
+) @strict@;
+CREATE INDEX lim_login_ticket_expiry ON lim_login_ticket(expires);
+CREATE TABLE lim_read_position (
+    account BLOB NOT NULL REFERENCES lim_account(id),
+    conversation BLOB NOT NULL REFERENCES lim_conversation(id),
+    seq INTEGER NOT NULL CHECK (seq >= 0),
+    PRIMARY KEY (account, conversation)
+) @strict@;
+-- Existing installations had no durable receipt. Start at the migration high-water mark.
+INSERT INTO lim_read_position(account, conversation, seq)
+SELECT m.account, c.id, c.last_seq FROM lim_account_member m
+JOIN lim_conversation c ON c.id = m.conversation
+UNION
+SELECT d.account, c.id, c.last_seq FROM lim_member m
+JOIN lim_device d ON d.id = m.device JOIN lim_conversation c ON c.id = m.conversation;
+)SQL";
+
 } // namespace lim::storage_detail

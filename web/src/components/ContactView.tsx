@@ -373,10 +373,10 @@ function Blocks() {
 }
 
 export function ContactView() {
-  const { contactSelection: selection, selectContact, contacts } = useChat()
+  const { contactSelection: selection, selectContact, contacts, setWorkspace } = useChat()
   const account = selection && 'account' in selection ? selection.account : null
   const contact = account && contacts.find((entry) => entry.account === account.account)
-  const title = selection?.kind === 'requests' ? '新的朋友' : selection?.kind === 'groups' ? '我的群聊'
+  const title = selection?.kind === 'requests' ? '好友申请' : selection?.kind === 'groups' ? '我的群聊'
     : selection?.kind === 'blocks' ? '黑名单' : contact ? '联系人名片' : '联系人'
 
   return (
@@ -385,6 +385,10 @@ export function ContactView() {
         {selection && <Button size="icon-sm" variant="ghost" className="md:hidden"
           aria-label="返回通讯录" onClick={() => selectContact(null)}><ArrowLeft /></Button>}
         <h2>{title}</h2>
+        {selection?.kind === 'groups' && <Button size="sm" variant="secondary" className="ml-auto md:hidden"
+          onClick={() => setWorkspace('group')}><Users />创建群聊</Button>}
+        {selection?.kind === 'requests' && <Button size="sm" variant="secondary" className="ml-auto md:hidden"
+          onClick={() => setWorkspace('add-friend')}><UserPlus />加好友</Button>}
       </header>
       <div className={styles.body}>
         {selection?.kind === 'requests' ? <Requests />

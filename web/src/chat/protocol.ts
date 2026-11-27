@@ -1,7 +1,7 @@
 import { z } from 'zod'
 
-const uuid = z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
-const sequence = z.string().regex(/^(0|[1-9][0-9]{0,18})$/)
+export const uuid = z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
+export const sequence = z.string().regex(/^(0|[1-9][0-9]{0,18})$/)
   .refine((value) => value.length < 19 || value <= '9223372036854775807')
 const token = z.string().regex(/^[0-9a-f]{64}$/)
 const account = z.object({ account: uuid, username: z.string(), display_name: z.string() })
@@ -58,6 +58,7 @@ const conversation = z.object({
   conversation_id: uuid,
   after: sequence,
   last_seq: sequence,
+  read_seq: sequence.optional(),
   profile: z.enum(['host', 'mls']),
   group_instance_id: uuid.optional(),
   epoch: sequence.optional(),
@@ -77,6 +78,7 @@ const event = z.object({
   client_message_id: uuid,
   content_type: contentType,
   payload_base64: z.base64().min(1),
+  created_at: z.number().int().nonnegative().optional(),
   account_id: uuid.optional(),
   username: z.string().optional(),
   display_name: z.string().optional(),
@@ -226,7 +228,7 @@ export type AccountCredentials = {
   device_id: string
   device_name: string
 }
-export type RegisterCredentials = AccountCredentials & { display_name: string }
+export type RegisterCredentials = AccountCredentials & { display_name: string; email?: string }
 
 export const MAX_MEDIA_BYTES = 20 * 1024 * 1024
 const MEDIA_DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024
@@ -247,6 +249,13 @@ const errors: Record<string, string> = {
   unsupported_rpc: '当前服务版本尚未提供此功能。',
   unauthenticated: '登录状态或设备令牌无效，请重新登录。',
   device_revoked: '此设备已被撤销。',
+  email_taken: '此邮箱已被其他账号使用。',
+  identity_in_use: '此 GitHub 身份或 LIM 账号已有其他绑定。',
+  login_ticket_expired: '登录凭证已过期或已使用，请重新登录。',
+  github_origin: '请在服务配置的公开网址打开 LIM 再使用 GitHub 登录。',
+  github_state_invalid: '授权已过期或来自另一个标签页，请从此浏览器重新开始。',
+  github_cancelled: 'GitHub 授权未完成，可以重新授权或使用密码登录。',
+  github_session_changed: '当前 LIM 账号已切换，请从要绑定的账号重新开始。',
   username_taken: '这个用户名已被使用，请换一个。',
   not_found_or_forbidden: '此会话已不存在或无权操作。',
   recovery_required: '服务已切换恢复代次。请重新连接设备。',
@@ -267,6 +276,7 @@ const errors: Record<string, string> = {
   identity_authorization_required: '这台设备需要由已有的身份登记设备授权。',
   invalid_identity: '设备证书或 MLS 密钥包验证失败。',
   key_packages_unavailable: '部分成员暂时没有可用的密钥包。请让对方上线后重试。',
+  mls_target_pending: '请先在这台新设备导入授权码并联网，再点同步会话授权。',
   mls_no_devices_to_add: '本账号没有待加入此会话的已授权设备。',
   mls_state_unavailable: '此设备缺少连续的 MLS 状态，请从已授权设备重新加入会话。',
   mls_invalid_event: 'MLS 事件验证失败，已暂停同步和发送。',
@@ -387,6 +397,34 @@ function publicRpc<T>(method: string, params: object, schema: z.ZodType<T>, sign
   ))
 }
 
+const loginProof = z.object({ ticket: token, username: z.string(), handle: z.string() })
+const providerSettings = z.object({ email: z.boolean(), github: z.object({
+  authorize_url: z.url(), client_id: z.string(), redirect_uri: z.url(),
+}).optional() })
+const loginMethods = z.object({ email: z.string(), has_password: z.boolean(), github_handle: z.string() })
+export type Providers = z.infer<typeof providerSettings>
+export type LoginProof = z.infer<typeof loginProof>
+export type LoginMethods = z.infer<typeof loginMethods>
+
+export function providers(signal: AbortSignal) {
+  return publicRpc('auth.providers', {}, providerSettings, signal)
+}
+
+export function provePassword(username: string, password: string, signal: AbortSignal) {
+  return publicRpc('account.password.prove', { username, password }, loginProof, signal)
+}
+
+export function loginTicket(ticket: string, device_id: string, device_name: string, username: string | undefined, signal: AbortSignal) {
+  return publicRpc('account.ticket.login', { ticket, device_id, device_name, username }, authResult, signal)
+}
+
+export async function exchangeGithub(code: string, verifier: string, signal: AbortSignal) {
+  const response = await request('/v1/auth/github/exchange', undefined, { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, verifier }),
+  }, signal)
+  return parse(loginProof, await json(response))
+}
+
 export function register(credentials: RegisterCredentials, signal: AbortSignal) {
   return publicRpc('account.register', credentials, authResult, signal)
 }
@@ -444,6 +482,22 @@ export class LimClient {
     return rpc(method, params, schema, signal, (path, options, currentSignal) => (
       this.#request(path, options, currentSignal)
     ))
+  }
+
+  loginMethods(generation: string, signal: AbortSignal) {
+    return this.rpc('account.logins', { generation }, loginMethods, signal)
+  }
+
+  setEmail(generation: string, email: string, signal: AbortSignal) {
+    return this.rpc('account.email.set', { generation, email }, loginMethods, signal)
+  }
+
+  setGithub(generation: string, ticket: string | undefined, signal: AbortSignal) {
+    return this.rpc(ticket ? 'account.github.link' : 'account.github.unlink', { generation, ticket }, loginMethods, signal)
+  }
+
+  markRead(generation: string, conversation_id: string, through: string, signal: AbortSignal) {
+    return this.rpc('conversation.read', { generation, conversation_id, through }, z.object({ read_seq: sequence }), signal)
   }
 
   identify(signal: AbortSignal) {

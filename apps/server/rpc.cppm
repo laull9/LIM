@@ -32,6 +32,8 @@ inline constexpr std::size_t kRpcRequestBytes = 512 * 1024;
 
 struct PasswordRequest {
     bool registration;
+    bool proof_only;
+    std::string email;
     std::string username;
     std::string display_name;
     std::string password;
@@ -154,14 +156,14 @@ std::string device_name_field(const Json& params) {
 
 std::string search_prefix(std::string_view input) {
     const auto value = trim(input);
-    if (value.empty() || value.size() > 32 || !LString::valid_utf8(value)) {
+    if (value.empty() || value.size() > 48 || !LString::valid_utf8(value)) {
         throw InvalidParams{};
     }
     std::string result;
     result.reserve(value.size());
     for (const char raw : value) {
         const auto byte = static_cast<unsigned char>(raw);
-        if (byte < 0x20 || byte == 0x7f || byte == '%' || byte == '\\') {
+        if (byte < 0x20 || byte == 0x7f) {
             throw InvalidParams{};
         }
         if (byte >= 'A' && byte <= 'Z') {
@@ -191,22 +193,17 @@ Result<DefaultRooms> ensure_defaults(Store& store, Id account, std::string_view 
     const auto self_room = random_id();
     const auto system_room = random_id();
     const auto sys_key = random_id();
-    const auto self_key = random_id();
-    if (!self_room || !system_room || !sys_key || !self_key) {
+    if (!self_room || !system_room || !sys_key) {
         throw std::runtime_error("cannot create default conversation identifiers");
     }
     const std::string welcome_text =
         "欢迎来到 LIM，" + std::string(display_name) + "（@" + std::string(username) +
         "）！当前设备「" + std::string(device_name) +
-        "」已自动登记。你可以先在「与自己对话」里测试文字、语音、照片、视频或文件，也可以在左侧「联"
-        "系人」中按用户名搜索好友。当前会话为宿主可读模式。";
-    const std::string self_text = "这里是你的私人空间「与自己对话」。在这里发送的笔记、语音、照片、"
-                                  "视频和文件都会在你的所有已登录设备之间实时同步。";
+        "」已登记。打开会话列表中的「加好友」或「创建群聊」即可开始。";
     const auto welcome_json = make_system_payload("欢迎使用 LIM", welcome_text);
-    const auto self_json = make_system_payload("我的随手记", self_text);
-    constexpr DefaultRoomNames names{"与自己对话", "系统消息", "LIM 系统通知", "LIM System"};
+    constexpr DefaultRoomNames names{"我的笔记", "系统消息", "LIM 系统通知", "LIM System"};
     return store.ensure_default_conversations(account, *self_room, *system_room, *sys_key,
-                                              *self_key, welcome_json, self_json, names);
+                                              Id{}, welcome_json, {}, names);
 }
 
 struct TokenPair {
@@ -313,6 +310,7 @@ Json summary_json(const ConversationSummary& summary) {
     result["conversation_id"] = encode_id(summary.id);
     result["after"] = std::to_string(summary.after);
     result["last_seq"] = std::to_string(summary.last_seq);
+    result["read_seq"] = std::to_string(summary.read_seq);
     result["profile"] = summary.profile;
     if (summary.group_instance_id) {
         result["group_instance_id"] = encode_id(*summary.group_instance_id);
@@ -342,7 +340,7 @@ std::string rpc_method(const Json& request) {
 }
 
 bool is_password_method(std::string_view method) {
-    return method == "account.register" || method == "account.login";
+    return method == "account.register" || method == "account.login" || method == "account.password.prove";
 }
 
 RpcError rate_error() {
@@ -356,13 +354,14 @@ RpcError rate_error() {
 
 RateClass rpc_rate_class(const Json& request) {
     const auto method = rpc_method(request);
-    if (is_password_method(method) || method == "account.refresh") {
+    if (is_password_method(method) || method == "account.refresh" || method == "account.ticket.login") {
         return RateClass::Auth;
     }
     if (method == "message.send" || method == "conversation.start" ||
         method == "conversation.create" || method == "conversation.set_member" ||
         method == "conversation.expire" || method == "device.revoke" || method == "device.remove" ||
-        method == "account.logout" || method == "contact.add" || method == "contact.remove" ||
+        method == "account.logout" || method == "account.email.set" || method == "account.github.link" ||
+        method == "account.github.unlink" || method == "conversation.read" || method == "contact.add" || method == "contact.remove" ||
         method == "contact.update" || method == "contact.request.send" ||
         method == "contact.request.respond" || method == "contact.block" ||
         method == "contact.unblock" || method == "account.prefs.set") {
@@ -383,25 +382,36 @@ std::optional<PasswordRequest> password_request(const Json& request) {
     }
     try {
         const auto params = request["params"];
-        const auto username = normalized_username(text_field(params, "username"));
+        const bool registration = method == "account.register";
+        const bool proof_only = method == "account.password.prove";
+        const auto identifier = text_field(params, "username");
+        const auto username = !registration && identifier.contains('@') ? normalized_email(identifier)
+                                                                        : normalized_username(identifier);
         auto password = text_field(params, "password");
         if (!username || password.size() < 8 || password.size() > 128) {
             return std::nullopt;
         }
-        const bool registration = method == "account.register";
+        std::string email;
         std::string display;
         if (registration) {
+            if (params.contains("email")) {
+                const auto normalized = normalized_email(text_field(params, "email"));
+                if (!normalized) {
+                    return std::nullopt;
+                }
+                email = *normalized;
+            }
             display = trim(text_field(params, "display_name"));
             if (!valid_display_name(display)) {
                 return std::nullopt;
             }
         }
-        return PasswordRequest{registration,
+        return PasswordRequest{registration, proof_only, std::move(email),
                                *username,
                                std::move(display),
                                std::move(password),
-                               id_field(params, "device_id"),
-                               device_name_field(params)};
+                               proof_only ? Id{} : id_field(params, "device_id"),
+                               proof_only ? std::string{} : device_name_field(params)};
     } catch (const InvalidParams&) {
         return std::nullopt;
     }
@@ -422,6 +432,44 @@ void run_password_work(PasswordWork& work) {
 
 namespace {
 
+Json finish_login(Store& store, const AuthContext& context, const TokenPair& tokens,
+                  std::string_view device_name, bool notify, NotificationHub& hub) {
+    const auto defaults = ensure_defaults(store, context.session.account, context.username, context.display_name,
+                                          std::string(device_name));
+    require(defaults);
+    if (notify) {
+        if (const auto notice_key = random_id()) {
+            const auto notice = make_system_payload(
+                "安全提醒", "设备「" + std::string(device_name) + "」（" +
+                                encode_id(context.session.device).substr(0, 8) + "…）已登录你的账号。");
+            if (store.append_system_notice(context.session.account, *notice_key, notice)) {
+                const auto room =
+                    store.conversation_summary(context.session, defaults->system_room.id);
+                if (room) {
+                    hub.hint(room->id, room->last_seq);
+                }
+            }
+        }
+    }
+    hub.catalog(context.session.account);
+    return auth_response(context, tokens);
+}
+
+Json proof_response(Store& store, const LoginProof& proof) {
+    const auto token = random_token();
+    const auto digest = token ? secret_digest(*token) : std::nullopt;
+    if (!digest) {
+        throw std::runtime_error("cannot create login proof");
+    }
+    const auto username = store.issue_login_ticket(proof, *digest, current_time());
+    require(username);
+    auto result = Json::object();
+    result["ticket"] = *token;
+    result["username"] = *username;
+    result["handle"] = proof.handle;
+    return result;
+}
+
 Json finish_password(Store& store, const PasswordWork* work, NotificationHub& hub) {
     if (!work) {
         throw InvalidParams{};
@@ -437,6 +485,9 @@ Json finish_password(Store& store, const PasswordWork* work, NotificationHub& hu
         }
         throw from_failure(Failure{Error::Unauthenticated, std::nullopt});
     }
+    if (request.proof_only) {
+        return proof_response(store, LoginProof{(*work->account)->id, {}, 0, {}});
+    }
     const auto account = request.registration ? random_id() : std::optional((*work->account)->id);
     const auto credential = random_id();
     const auto login = random_id();
@@ -449,30 +500,12 @@ Json finish_password(Store& store, const PasswordWork* work, NotificationHub& hu
             ? store.register_account_with_login(
                   *account, request.username, request.display_name, *work->hash, *login,
                   request.device, request.device_name, *credential, tokens.access_digest,
-                  tokens.refresh_digest, tokens.now, tokens.access_expires, tokens.refresh_expires)
+                  tokens.refresh_digest, tokens.now, tokens.access_expires, tokens.refresh_expires, request.email)
             : store.create_login(*login, *account, request.device, request.device_name, *credential,
                                  tokens.access_digest, tokens.refresh_digest, tokens.now,
                                  tokens.access_expires, tokens.refresh_expires);
     require(context);
-    const auto defaults = ensure_defaults(store, *account, context->username, context->display_name,
-                                          request.device_name);
-    require(defaults);
-    if (!request.registration) {
-        if (const auto notice_key = random_id()) {
-            const auto notice = make_system_payload(
-                "安全提醒", "设备「" + request.device_name + "」（" +
-                                encode_id(request.device).substr(0, 8) + "…）已登录你的账号。");
-            if (store.append_system_notice(*account, *notice_key, notice)) {
-                const auto room =
-                    store.conversation_summary(context->session, defaults->system_room.id);
-                if (room) {
-                    hub.hint(room->id, room->last_seq);
-                }
-            }
-        }
-    }
-    hub.catalog(*account);
-    return auth_response(*context, tokens);
+    return finish_login(store, *context, tokens, request.device_name, !request.registration, hub);
 }
 
 Json refresh_account(Store& store, const Json& params) {
@@ -953,6 +986,86 @@ Json dispatch(Store& store, const Config& config, const Principal& principal,
     }
     if (is_password_method(method)) {
         return finish_password(store, password, hub);
+    }
+    if (method == "auth.providers") {
+        auto settings = Json::object();
+        settings["email"] = true;
+        if (config.github) {
+            auto github = Json::object();
+            github["authorize_url"] = config.github->origin + "/login/oauth/authorize";
+            github["client_id"] = config.github->client_id;
+            github["redirect_uri"] = config.github->redirect_uri;
+            settings["github"] = std::move(github);
+        }
+        return settings;
+    }
+    if (method == "account.ticket.login") {
+        const auto digest = secret_digest(text_field(params, "ticket"));
+        const auto username = params.contains("username")
+                                  ? normalized_username(text_field(params, "username"))
+                                  : std::optional<std::string>("");
+        if (!digest || !username) {
+            throw InvalidParams{};
+        }
+        const auto account = random_id();
+        const auto login = random_id();
+        const auto credential = random_id();
+        if (!account || !login || !credential) {
+            throw std::runtime_error("cannot create login identifiers");
+        }
+        const auto tokens = make_tokens();
+        const DeviceLogin grant{
+            *login,      id_field(params, "device_id"), device_name_field(params),
+            *credential, tokens.access_digest,          tokens.refresh_digest,
+            tokens.now,  tokens.access_expires,         tokens.refresh_expires};
+        const auto auth = store.login_with_ticket(
+            *digest, config.github ? config.github->origin : "", *account, *username, grant);
+        require(auth);
+        return finish_login(store, *auth, tokens, grant.device_name,
+                            auth->session.account != *account, hub);
+    }
+    if (method == "account.logins" || method == "account.email.set" ||
+        method == "account.github.link" || method == "account.github.unlink") {
+        const auto& session = device_session(principal, params);
+        if (!principal.account_session) {
+            throw from_failure({Error::NotFoundOrForbidden, {}});
+        }
+        if (method == "account.email.set") {
+            const auto raw = text_field(params, "email");
+            const auto email = raw.empty() ? std::optional<std::string>("") : normalized_email(raw);
+            if (!email) {
+                throw InvalidParams{};
+            }
+            require(store.set_login_email(session, *email));
+        } else if (method == "account.github.link") {
+            const auto digest = secret_digest(text_field(params, "ticket"));
+            if (!config.github || !digest) {
+                throw InvalidParams{};
+            }
+            require(store.link_github(session, *digest, config.github->origin, current_time()));
+        } else if (method == "account.github.unlink") {
+            require(store.unlink_github(session));
+        }
+        const auto methods = store.login_methods(session);
+        require(methods);
+        auto result = Json::object();
+        result["email"] = methods->email;
+        result["github_handle"] = methods->github_handle;
+        result["has_password"] = methods->has_password;
+        return result;
+    }
+    if (method == "conversation.read") {
+        const auto& session = device_session(principal, params);
+        const auto through = sequence_field(params, "through");
+        const auto position =
+            store.mark_read(session, id_field(params, "conversation_id"), through);
+        require(position);
+        if (position->advanced) {
+            hub.read_progress(session.account, session.device);
+        }
+        auto result = Json::object();
+        result["read_seq"] = std::to_string(position->seq);
+        return result;
     }
     if (method == "account.refresh") {
         return refresh_account(store, params);

@@ -35,17 +35,39 @@ xmake run lim-server --config /absolute/path/lim.json
 
 SQLite 路径以配置文件所在目录为基准。PostgreSQL 改用 `{"backend":"postgresql"}`，并通过 `LIM_SERVER_PG` 提供 libpq 连接信息。正常重启提供同一恢复代次。端口可设为 `0` 让系统分配，实际端口出现在启动输出中。探针为 `GET /health/live` 和 `GET /health/ready`，后者检查数据库与恢复代次。
 
+## 邮箱与 GitHub 登录配置
+
+密码账号可以用用户名或登录邮箱进入。注册时可选填邮箱，已有账号可在「账号与设备 → 登录方式」中添加、更换或清空。邮箱大小写等价，仅账号本人可见。当前邮箱作为密码登录别名使用，暂未提供邮件验证或密码找回。
+
+启用 GitHub 登录需要在 GitHub 注册 OAuth App，将回调地址设为 `https://你的域名/auth/github/callback`。在服务配置根对象加入以下字段，将客户端密钥通过环境变量 `LIM_GITHUB_CLIENT_SECRET` 提供给服务进程并重启。GitHub Enterprise Server 可额外配置 `github.origin` 为实例的 HTTPS 源地址。开发环境支持回环 HTTP 地址。[GitHub OAuth App 授权流程](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)
+
+```json
+{
+  "github": {
+    "client_id": "你的 OAuth App Client ID",
+    "public_origin": "https://你的域名"
+  }
+}
+```
+
+公开站点将 `/auth/github/callback` 交给前端 SPA，`/rpc` 和 `/v1/` 转发至同一 LIM 服务。浏览器使用单标签页的随机 `state` 和 PKCE S256，回调后向 `POST /v1/auth/github/exchange` 发送 JSON `{code, verifier}`。服务端通过 GitHub 的授权码交换和用户资料接口确认数字 ID，向浏览器返回五分钟有效的 LIM 一次性票据。GitHub 访问令牌仅用于这次身份查询。已有 LIM 账号从登录设置主动绑定。首次使用 GitHub 创建账号需选择可用的 LIM 用户名。未配置 OAuth App 时，密码与设备令牌登录照常可用。
+
 ## 调用
 
 账号版客户端先调用公共方法完成注册或登录，用返回的 `access_token` 发起其余请求；访问令牌 15 分钟有效，`refresh_token` 30 天有效并在每次续期时轮换。`account.register`、`account.login` 和 `account.refresh` 不需要 Authorization 头。登录参数中的 `device_id` 是客户端持久保存的稳定 UUID；同账号、同设备 ID 重复登录不会生成第二台设备。除 `session.info`、公共账号方法和 `account.logout` 外，业务方法均要求 `generation`。UUID 使用带连字符的小写文本，序号为无前导零的十进制字符串。操作员令牌与静态设备令牌路径保留兼容，但不作为普通用户入口。
 
 | 方法 | 凭据 | 业务参数与行为 |
 | --- | --- | --- |
-| `account.register` | 公共 | `username`、`password`、`display_name`、`device_id`、`device_name`；创建账号和登录会话 |
-| `account.login` | 公共 | `username`、`password`、`device_id`、`device_name`；复用现有设备或登记新设备 |
+| `auth.providers` | 公共 | 返回邮箱能力和已启用的 GitHub 授权地址、Client ID、回调地址 |
+| `account.password.prove` | 公共 | `username`（用户名或邮箱）、`password`，返回 `ticket`、规范用户名和 `handle` |
+| `account.ticket.login` | 公共 | `ticket`、`device_id`、`device_name`。首次 GitHub 注册还需 `username`，用户名冲突后可在票据有效期内重选 |
+| `account.logins` / `account.email.set` | 账号会话 | 读取私有登录方式，或用 `email` 更新密码账号的登录邮箱。空串移除邮箱 |
+| `account.github.link` / `account.github.unlink` | 账号会话 | 用 GitHub 票据主动绑定，或解除绑定。仅有 GitHub 登录的账号保留唯一的登录方式 |
+| `account.register` | 公共 | 可选 `email`， `username`、`password`、`display_name`、`device_id`、`device_name`；创建账号和登录会话 |
+| `account.login` | 公共 | `username` 也接受登录邮箱。 `username`、`password`、`device_id`、`device_name`；复用现有设备或登记新设备 |
 | `account.refresh` | 公共 | `refresh_token`；原子轮换访问和刷新令牌，旧刷新令牌立即失效 |
 | `account.logout` | 账号访问令牌 | 无；吊销当前登录会话 |
-| `account.search` | 设备 | `query`，用户名前缀与昵称搜索（转义通配符），最多 20 个账号 |
+| `account.search` | 设备 | `query` 为 1–48 个 UTF-8 字节，按完整用户名、用户名前缀、昵称包含匹配排序，最多返回 20 个账号。`%`、`_` 和反斜线按字面匹配 |
 | `contact.list` | 设备 | 返回联系人列表（含 `remark`、`group_tag`、`starred`、`updated_at`） |
 | `contact.add` / `contact.remove` | 设备 | `account_id`，直接添加或删除联系人（向后兼容） |
 | `contact.update` | 设备 | `account_id` 及可选 `remark`、`group_tag`、`starred`；更新联系人元数据 |
@@ -60,13 +82,14 @@ SQLite 路径以配置文件所在目录为基准。PostgreSQL 改用 `{"backend
 | `session.info` | 设备 | 无，返回 `generation`、`account`、`device`；账号会话另返回用户名和昵称 |
 | `conversation.create` | 操作员 | `conversation_id`、`profile: "host"`，兼容旧宿主集成 |
 | `conversation.set_member` | 操作员 | `conversation_id`、`device_id`、布尔值 `active`，兼容旧设备级成员 |
-| `conversation.list` | 设备 | 可选会话 UUID `after`，逐页返回成员可读下界、会话高水位、模式（`host`/`mls`）、MLS 元数据（`group_instance_id`/`epoch`/`rekey_required`）及成员列表 |
+| `conversation.read` | 设备 | `conversation_id`、`through`，返回账号在会话中的 `read_seq`。重复或较旧的位置不会后退，超过高水位会返回参数错误 |
+| `conversation.list` | 设备 | 返回账号已读序号 `read_seq`。 可选会话 UUID `after`，逐页返回成员可读下界、会话高水位、模式（`host`/`mls`）、MLS 元数据（`group_instance_id`/`epoch`/`rekey_required`）及成员列表 |
 | `message.send` | 设备 | `conversation_id`、`client_message_id`、`content_type`、正文（受双向黑名单约束） |
 | `conversation.events` | 设备 | `conversation_id`、排除下界 `after`、可选固定上界 `up_to`；事件包含 `account_id`、`username`、`display_name`、`type`、`profile`、`created_at` 及 MLS 字段 |
 | `conversation.expire` | 操作员 | `conversation_id`、`through`，清理截至该序号的正文并保留幂等键 |
 | `device.revoke` | 操作员 | `device_id`，撤销设备、移除设备级成员资格并冻结其参与的 MLS 会话 |
 
-`account.register` 和 `account.login` 的密码哈希与校验运行在独立双线程 `scrypt` CPU 池（`N=32768,r=8,p=1,maxmem=64MiB`，16 字节盐与 32 字节输出），禁止放入 JSON-RPC 批处理（否则返回 `-32600`），未知账号同样执行校验以消除计时侧信道。注册在单事务内原子创建账号、设备与登录会话。MLS 端到端加密路由、二进制收发、媒体上传/Range 下载与 WebSocket 推送见 [LIM v1 协议](protocol.md)。
+`account.register`、`account.login` 和 `account.password.prove` 的密码哈希与校验运行在独立双线程 `scrypt` CPU 池（`N=32768,r=8,p=1,maxmem=64MiB`，16 字节盐与 32 字节输出），禁止放入 JSON-RPC 批处理（否则返回 `-32600`），未知账号同样执行校验以消除计时侧信道。注册在单事务内原子创建账号、设备与登录会话。MLS 端到端加密路由、二进制收发、媒体上传/Range 下载与 WebSocket 推送见 [LIM v1 协议](protocol.md)。
 
 ```json
 {"jsonrpc":"2.0","id":"send-1","method":"message.send","params":{

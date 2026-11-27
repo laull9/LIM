@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { encryptMediaBlob } from './encrypted-media'
 import { contactName, roomTitle, senderLabel } from './naming'
-import { hasEncryptedAttachments, parseRichMessage, projectTimeline, summarizeContent } from './rich-message'
+import { hasEncryptedAttachments, parseRichMessage, projectTimeline, searchMessages, summarizeContent } from './rich-message'
 import type { RichPayload } from './rich-message'
 
 describe('voice rich messages', () => {
@@ -62,5 +62,42 @@ describe('call record and contact names', () => {
     expect(roomTitle({
       kind: 'direct', profile: 'host', conversation_id: 'r', after: '0', last_seq: '0', members: [peer],
     }, ownAccount, remarks)).toBe('工作伙伴')
+  })
+})
+
+describe('chat history compatibility and search', () => {
+  function message(seq: string, payload: unknown) {
+    return {
+      room: 'r', seq, order: seq, id: crypto.randomUUID(), device: 'd', account: 'a',
+      text: JSON.stringify(payload), type: 'application/json' as const,
+    }
+  }
+  const envelope = { v: 1, lim_msg: true }
+
+  it('keeps a readable JSON fallback for incomplete or unknown cards and processes subsequent messages', () => {
+    const rows = [
+      { ...envelope, kind: 'image' }, { ...envelope, kind: 'voice', voice: {} },
+      { ...envelope, kind: 'pin', targetSeq: '1', pinned: 'yes' }, { ...envelope, kind: 'future' },
+    ].map((payload, i) => message(String(i + 1), payload))
+    rows.push(message('5', { ...envelope, kind: 'text', text: '后续文字' }))
+    expect(projectTimeline(rows, 'a', 'd', '我').messages.map((entry) => entry.kind))
+      .toEqual(['raw_json', 'raw_json', 'raw_json', 'raw_json', 'text'])
+    for (const row of rows.slice(0, 4)) expect(summarizeContent(row.type, row.text)).toBe(row.text.slice(0, 80))
+  })
+
+  it('finds filenames, code, places and poll options while excluding recalled messages', () => {
+    const file = { mediaId: crypto.randomUUID(), name: 'Budget.xlsx', ext: 'xlsx', mime: 'application/octet-stream', size: 15 }
+    const payloads = [
+      { kind: 'file', file }, { kind: 'code', code: { lang: 'sql', content: 'SELECT budget' } },
+      { kind: 'poll', poll: { question: '午餐', options: ['食堂', '咖啡馆'] } },
+      { kind: 'location', location: { name: '咖啡馆', address: '北街 12 号' } },
+      { kind: 'text', text: 'Budget 草稿' }, { kind: 'recall', targetSeq: '5' },
+    ]
+    const rows = payloads.map((payload, i) => message(String(i + 1), { ...envelope, ...payload }))
+    const { messages } = projectTimeline(rows, 'a', 'd', '我')
+    expect(searchMessages(messages, ' BUDGET ').map((entry) => entry.seq)).toEqual(['1', '2'])
+    expect(searchMessages(messages, '咖啡馆').map((entry) => entry.seq)).toEqual(['3', '4'])
+    expect(searchMessages(messages, '查询词')).toEqual([])
+    expect(searchMessages(messages, '')).toBe(messages)
   })
 })

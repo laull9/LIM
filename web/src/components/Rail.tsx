@@ -1,4 +1,4 @@
-import { Bookmark, LogOut, MessageSquare, Monitor, Moon, RefreshCw, Settings, Sun, Users } from 'lucide-react'
+import { LogOut, MessageSquare, Monitor, Moon, RefreshCw, Settings, Sun, Users } from 'lucide-react'
 import styles from './Rail.module.css'
 import { WaveMark } from './WaveDecor'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
@@ -20,9 +20,10 @@ const NAV: { key: NavKey; label: string; icon: typeof MessageSquare }[] = [
 /** 左侧潮汐导轨：品牌、视图切换、外观与账号菜单。 */
 export function Rail() {
   const {
-    identity, rooms, contacts, incomingRequests, nav, setNav, refresh, status, setWorkspace, openSelfChat, logout,
+    identity, unread, incomingRequests, nav, setNav, refresh, status, setWorkspace, logout,
   } = useChat()
   const { theme, toggle } = useTheme()
+  const unreadCount = Object.values(unread).reduce((sum, count) => sum + count, 0)
   const pendingCount = incomingRequests.filter((request) => request.status === 'pending').length
 
   return (
@@ -44,14 +45,14 @@ export function Rail() {
         {NAV.map(({ key, label, icon: Icon }) => {
           const active = nav === key
           const pending = key === 'contacts' ? pendingCount : 0
-          const count = key === 'chats' ? rooms.length : key === 'contacts' ? pending || contacts.length : 0
+          const count = key === 'chats' ? unreadCount : pending
           return (
             <Tooltip key={key}>
               <TooltipTrigger asChild>
                 <button
                   className={styles.navBtn}
                   data-active={active}
-                  aria-label={pending ? `${label}，${pending} 条待处理好友申请` : count ? `${label}，共 ${count} 项` : label}
+                  aria-label={pending ? `${label}，${pending} 条待处理好友申请` : count ? `${label}，${count} 条未读消息` : label}
                   aria-current={active ? 'page' : undefined}
                   onClick={() => setNav(key)}
                 >
@@ -100,9 +101,6 @@ export function Rail() {
               {status.state === 'online' ? '已连接' : status.state === 'blocked' ? '同步暂停' : '使用本地缓存'}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={() => void openSelfChat()}>
-              <Bookmark /> 与自己对话
-            </DropdownMenuItem>
             <DropdownMenuItem onSelect={refresh}>
               <RefreshCw /> 刷新会话目录
             </DropdownMenuItem>

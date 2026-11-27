@@ -290,6 +290,17 @@ describe('CallController', () => {
     expect(recipient.record).not.toHaveBeenCalled()
   })
 
+  it('records an undelivered call without attributing a refusal to the recipient', async () => {
+    const caller = endpoint()
+    await caller.controller.startCall(room, crypto.randomUUID())
+    const { call_id, conversation_id } = caller.frames[0]
+    await caller.controller.receive({ v: 1, type: 'call.reject', reason: 'declined', call_id, conversation_id })
+    expect(caller.controller.getSnapshot()).toMatchObject({ phase: 'ended', outcome: 'failed' })
+    expect(caller.record).toHaveBeenCalledExactlyOnceWith(conversation_id, {
+      callId: call_id, media: 'audio', outcome: 'failed', duration: 0,
+    })
+  })
+
   it('writes a missed record only on the caller after 45 seconds', async () => {
     const caller = endpoint()
     const callee = endpoint()

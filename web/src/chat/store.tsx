@@ -1,7 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { useMatch, useNavigate } from 'react-router'
+import { useLocation, useMatch, useNavigate } from 'react-router'
 import { ChatContext } from './chat-context'
 import type { Chat, ContactSelection, Item, LightboxMedia, NavKey, Workspace } from './chat-context'
 import { clearMediaObjectUrls } from './media'
@@ -12,19 +12,20 @@ import { useContacts } from './contacts'
 import { accountLabel, directPeer, senderLabel } from './naming'
 import { explain, LimError, sessionEnded } from './protocol'
 import type { Conversation, Identity, LimClient } from './protocol'
-import { hasEncryptedAttachments, projectTimeline } from './rich-message'
+import { hasEncryptedAttachments, projectTimeline, searchMessages } from './rich-message'
 import type { ProjectedMessage, RichPayload } from './rich-message'
 import {
-  directoryScope, enqueue, forgetRoom, markFailed, readAllQueued, readDirectory,
+  confirmRead, db, directoryScope, enqueue, noteRead, readingState, forgetRoom, markFailed, readAllQueued, readDirectory,
   readMlsTitles, readRoomPreviews, readTimeline, readTrust, retryPending, roomKey, saveDirectory, trustScope,
 } from './storage'
-import type { PendingMessage } from './storage'
+import type { PendingMessage, RoomPreviews } from './storage'
 import { deliver, loadOlder, synchronizeOnce, synchronizeRoom } from './sync'
 import type { SyncStatus } from './sync'
 
 const LOADING: SyncStatus = { state: 'loading' }
 const EMPTY_PENDING: PendingMessage[] = []
-const EMPTY_PREVIEWS: Record<string, string> = {}
+const EMPTY_TITLES: Record<string, string> = {}
+const EMPTY_PREVIEWS: RoomPreviews = {}
 const ENTER_PREF_KEY = 'lim.pref.enterToSend'
 
 function readEnterPref() {
@@ -49,20 +50,22 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
   const room = roomId ? roomKey(identity, roomId) : ''
   const mls = useMemo(() => new MlsClient(client, identity), [client, identity])
   const [socketOnline, setSocketOnline] = useState(false)
-  const [unread, setUnread] = useState<string[]>([])
+  const location = useLocation()
+  const target = new URLSearchParams(location.search).get('message')
+  const locatedSeq = target && /^[1-9][0-9]{0,18}$/.test(target) ? target : null
   const socketRef = useRef<LimSocket | null>(null)
   const reconcileRef = useRef<(id?: string, high?: string) => void>(() => {})
   const refreshDirectory = useRef<() => void>(() => {})
   const roomIdRef = useRef(roomId)
   const [rooms, setRooms] = useState<Conversation[]>([])
+  const [authorizationRequested, setAuthorizationRequested] = useState(false)
+  const localIdentityCount = useLiveQuery(() => authorizationRequested
+    ? db.mlsIdentities.where('key').equals(trustScope(identity)).count().catch(() => undefined) : 0, [authorizationRequested, identity])
   const [roomsError, setRoomsError] = useState('')
   const [ready, setReady] = useState(false)
   const [nav, setNavState] = useState<NavKey>('chats')
   const visibleRoomId = nav === 'chats' ? roomId : undefined
-  const setNav = (next: NavKey) => {
-    if (next === 'chats' && roomId) setUnread((current) => current.filter((entry) => entry !== roomId))
-    setNavState(next)
-  }
+  const setNav = setNavState
   const [workspace, setWorkspace] = useState<Workspace>('none')
   const [search, setSearch] = useState('')
   const [chatSearchState, setChatSearchState] = useState<{ room: string; open: boolean; query: string }>({
@@ -92,18 +95,66 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
   const [sync, setSync] = useState<{ room: string; value: SyncStatus }>({ room: '', value: LOADING })
   const [message, setMessage] = useState<{ room: string; text: string }>({ room: '', text: '' })
 
-  const titles = useLiveQuery(() => readMlsTitles(scope).catch(() => EMPTY_PREVIEWS), [scope])
+  const titles = useLiveQuery(() => readMlsTitles(scope).catch(() => EMPTY_TITLES), [scope])
   const presentedRooms = useMemo(() => rooms.map((entry) => entry.profile === 'mls'
     ? { ...entry, title: titles?.[entry.conversation_id] } : entry), [rooms, titles])
   const trust = useLiveQuery(() => readTrust(trustScope(identity)).catch(() => []), [identity]) ?? []
   const active = presentedRooms.find((entry) => entry.conversation_id === roomId) ?? null
+  const conversation = rooms.find((entry) => entry.conversation_id === roomId)
   const connection = useMemo(
-    () => (active ? { client, identity, conversation: active, room, mls } : null),
-    [client, identity, active, room, mls],
+    () => (conversation ? { client, identity, conversation, room, mls } : null),
+    [client, identity, conversation, room, mls],
   )
-  const timeline = useLiveQuery(() => (room ? readTimeline(room).catch(() => null) : null), [room])
+  const snapshot = useLiveQuery(async () => ({
+    room, value: room ? await readTimeline(room).catch(() => null) : null,
+  }), [room, cycle])
+  const timeline = snapshot?.room === room ? snapshot.value : undefined
   const pending = useLiveQuery(() => readAllQueued(scope).catch(() => EMPTY_PENDING), [scope]) ?? EMPTY_PENDING
   const previews = useLiveQuery(() => readRoomPreviews(scope).catch(() => EMPTY_PREVIEWS), [scope]) ?? EMPTY_PREVIEWS
+
+  const reading = useLiveQuery(() => readingState(identity, rooms).catch(() => ({
+    through: Object.fromEntries(rooms.map((entry) => [entry.conversation_id, entry.read_seq ?? entry.after])),
+    counts: {}, pending: [],
+  })), [identity, rooms])
+  const dirty = JSON.stringify(reading?.pending.map(({ room, through }) => [room, through]) ?? [])
+  useEffect(() => {
+    if (dirty === '[]') return
+    const controller = new AbortController()
+    const { signal } = controller
+    let timer = 0
+    let running = false
+    async function flush() {
+      if (running || signal.aborted) return
+      running = true
+      const changes: [string, string][] = JSON.parse(dirty)
+      let retry = false
+      for (const [key, through] of changes) {
+        if (signal.aborted) return
+        try {
+          const id = key.slice(scope.length + 1)
+          const result = await client.markRead(identity.generation, id, through, signal)
+          await confirmRead(key, result.read_seq)
+        } catch (error) {
+          if (signal.aborted) return
+          if (sessionEnded(error)) { disconnect(explain(error)); return }
+          if (error instanceof LimError && error.kind === 'not_found_or_forbidden') continue
+          retry = true
+        }
+      }
+      running = false
+      if (retry && !signal.aborted) timer = window.setTimeout(() => void flush(), 10_000)
+    }
+    const online = () => { clearTimeout(timer); void flush() }
+    timer = window.setTimeout(() => void flush(), 300)
+    window.addEventListener('online', online)
+    return () => { clearTimeout(timer); controller.abort(); window.removeEventListener('online', online) }
+  }, [dirty, client, scope, identity.generation, disconnect])
+  const readSeq = active && reading?.through[active.conversation_id]
+  const markSeen = useCallback((seq: string) => {
+    if (room && readSeq != null && BigInt(seq) > BigInt(readSeq)) {
+      void noteRead(room, seq).catch(() => setMessage({ room, text: '本机无法保存阅读进度。' }))
+    }
+  }, [room, readSeq])
 
   const pendingRef = useRef<PendingMessage[]>(pending)
   const roomsRef = useRef(rooms)
@@ -197,6 +248,7 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
     const { signal } = current
     let running = false
     let again = false
+    let saved: Conversation[] | undefined
     async function load() {
       if (signal.aborted) return
       if (running) {
@@ -206,17 +258,32 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
       running = true
       try {
         void refreshContacts()
-        const list = await client.conversations(identity.generation, signal)
+        const incoming = await client.conversations(identity.generation, signal)
         if (!signal.aborted) {
+          // The catalog is validated JSON. Reuse unchanged rooms so an unrelated
+          // directory refresh doesn't restart the active room's sync or long poll.
+          const previous = roomsRef.current
+          const byId = new Map(previous.map((entry) => [entry.conversation_id, entry]))
+          const merged = incoming.map((entry) => {
+            const old = byId.get(entry.conversation_id)
+            return old && JSON.stringify(old) === JSON.stringify(entry) ? old : entry
+          })
+          const list = previous.length === merged.length && merged.every((entry, i) => entry === previous[i])
+            ? previous : merged
           remoteLoaded.current = true
           roomsRef.current = list
           setRooms(list)
           reconcileRef.current()
           setRoomsError('')
           setReady(true)
-          void saveDirectory(scope, list).catch(() => {
-            setRoomsError('浏览器无法保存会话目录缓存。')
-          })
+          if (list !== saved) {
+            try {
+              await saveDirectory(scope, list)
+              saved = list
+            } catch {
+              if (!signal.aborted) setRoomsError('浏览器无法保存会话目录缓存。')
+            }
+          }
         }
       } catch (error) {
         if (signal.aborted) return
@@ -300,9 +367,6 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
             if (signal.aborted) return
             const previous = synced.get(id)
             if (previous === undefined || BigInt(previous) < BigInt(high)) synced.set(id, high)
-            if (previous !== undefined && BigInt(previous) < BigInt(high) && roomIdRef.current !== id) {
-              setUnread((current) => current.includes(id) ? current : [...current, id])
-            }
             if (conversation.profile === 'mls' && roomIdRef.current === id) {
               await mls.observe(conversation, signal)
               if (signal.aborted) return
@@ -370,7 +434,6 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
         const conversation = roomsRef.current.find((entry) => entry.conversation_id === id)
         if (!conversation || (conversation.rekey_required && BigInt(high) > BigInt(conversation.last_seq))) refreshDirectory.current()
         if (!conversation) return
-        if (id !== roomIdRef.current && BigInt(high) > BigInt(synced.get(id) ?? '0')) setUnread((current) => current.includes(id) ? current : [...current, id])
         reconcile(id, high)
       },
       onCatalog: () => refreshDirectory.current(),
@@ -400,7 +463,9 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
     const initialize = () => {
       if (!signal.aborted && navigator.onLine) {
         void mls.initialize(signal).catch((error: unknown) => {
-          if (!signal.aborted && sessionEnded(error)) disconnect(explain(error))
+          if (signal.aborted) return
+          if (error instanceof LimError && error.kind === 'identity_authorization_required') setAuthorizationRequested(true)
+          else if (sessionEnded(error)) disconnect(explain(error))
         })
       }
     }
@@ -425,12 +490,12 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
 
   useEffect(() => {
     roomIdRef.current = visibleRoomId
-    const ordered = [...rooms].sort((a, b) => BigInt(a.last_seq) < BigInt(b.last_seq) ? 1
-      : BigInt(a.last_seq) > BigInt(b.last_seq) ? -1 : a.conversation_id.localeCompare(b.conversation_id))
+    const ordered = [...rooms].sort((a, b) =>
+      (previews[b.conversation_id]?.updatedAt ?? 0) - (previews[a.conversation_id]?.updatedAt ?? 0))
     socketRef.current?.setSubscriptions([
       ...(roomId ? [roomId] : []), ...ordered.map((entry) => entry.conversation_id),
     ])
-  }, [roomId, rooms, visibleRoomId])
+  }, [roomId, rooms, previews, visibleRoomId])
 
   /* ── 活动会话在推送断开时接管长轮询 ── */
   useEffect(() => {
@@ -567,6 +632,7 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
     () => projectTimeline(items, identity.account, identity.device, ownDisplayName, remarks),
     [items, identity.account, identity.device, ownDisplayName, remarks],
   )
+  const visibleMessages = useMemo(() => searchMessages(projected.messages, chatSearch), [projected.messages, chatSearch])
 
   const toggleReaction = useCallback(async (targetSeq: string, emoji: string) => {
     if (!room) return
@@ -624,11 +690,11 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
     return conversation
   }, [client, identity.generation, mls])
 
-  const openChat = useCallback((id: string) => {
+  const openChat = useCallback((id: string, seq?: string) => {
     setNavState('chats')
-    setUnread((current) => current.filter((entry) => entry !== id))
-    navigate(`/c/${id}`)
-  }, [navigate])
+    setChatSearchState({ room: roomKey(identity, id), open: false, query: '' })
+    navigate(`/c/${id}${seq ? `?message=${seq}` : ''}`)
+  }, [identity, navigate])
 
   const createChat = useCallback(async (accounts: string[], title?: string, profile?: Conversation['profile']) => {
     openChat((await createConversation(accounts, title, profile)).conversation_id)
@@ -680,31 +746,17 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
     }
   }, [connection, mls])
 
+  const inviteDevice = useCallback(async (conversation: Conversation, device: string, signal: AbortSignal) => {
+    const link = { identity, client, mls, conversation, room: roomKey(identity, conversation.conversation_id) }
+    await synchronizeOnce(link, signal)
+    const changed = await mls.rotate(conversation, signal, true, device)
+    await synchronizeOnce(link, signal)
+    return changed
+  }, [identity, client, mls])
+
   const verifyContact = useCallback(async (account: string, fingerprint: string) => {
     await mls.verify(account, fingerprint, new AbortController().signal)
   }, [mls])
-
-  const openSelfChat = useCallback(async () => {
-    const existing = roomsRef.current.find((entry) => entry.kind === 'self')
-    if (existing) {
-      setNavState('chats')
-      navigate(`/c/${existing.conversation_id}`)
-      return
-    }
-    try {
-      await createChat([identity.account])
-    } catch (error) {
-      setRoomsError(explain(error))
-    }
-  }, [createChat, identity.account, navigate])
-
-  const openSystemChat = useCallback(() => {
-    const existing = roomsRef.current.find((entry) => entry.kind === 'system')
-    if (existing) {
-      setNavState('chats')
-      navigate(`/c/${existing.conversation_id}`)
-    }
-  }, [navigate])
 
   const cursor = timeline?.cursor
 
@@ -717,13 +769,16 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
     active,
     items,
     projected,
+    visibleMessages,
     previews,
     trust,
     mls,
-    unread: unread.filter((id) => id !== visibleRoomId),
+    unread: reading?.counts ?? {},
+    readSeq: readSeq ?? undefined, locatedSeq, markSeen,
+    needsEnrollment: authorizationRequested && localIdentityCount === 0,
     sendIssue,
     createChat,
-    rotateKeys,
+    rotateKeys, inviteDevice,
     verifyContact,
     prepended: cursor?.prepended ?? 0,
     position: cursor ? { floor: cursor.floor, before: cursor.before, after: cursor.after } : null,
@@ -734,6 +789,7 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
     issue: storageIssue || issue || status.detail || '',
     verified,
     timelineReady,
+    timelineError: timeline === null && Boolean(room),
     nav,
     setNav,
     workspace,
@@ -759,10 +815,8 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
     setReplyTo,
     setLightbox,
     setEnterToSend,
-    refresh: () => setCycle((count) => count + 1),
+    refresh: () => refreshDirectory.current(),
     startDirectChat,
-    openSelfChat,
-    openSystemChat,
     openRoom: openChat,
     closeRoom: () => navigate('/'),
     loadOlderMessages,

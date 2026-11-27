@@ -326,7 +326,9 @@ describe('MLS persistence and identity', () => {
     }] })
     const authorized = await new MlsClient(bobClient, bob).authorizeDevice(request, signal)
     await secondary.importAuthorization(authorized, signal)
-    expect(await secondary.ownFingerprint()).toBe(await b.ownFingerprint())
+    const primaryIdentity = await b.enrollmentStatus()
+    expect(primaryIdentity.role).toBe('root')
+    expect(await secondary.enrollmentStatus()).toEqual({ role: 'authorized', fingerprint: primaryIdentity.fingerprint })
     expect((await db.mlsIdentities.get(trustScope(replacement)))?.root).toBeUndefined()
 
     await enqueue(aRoom, '身份变化后禁止投递', 'text/plain', 'mls')

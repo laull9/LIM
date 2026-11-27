@@ -230,6 +230,47 @@ CREATE INDEX lim_media_pending ON lim_media(created_at) WHERE complete = 0;
 """
 
 
+# Frozen predecessor schema for v5-to-current upgrades.
+SCHEMA_V5_ADDITIONS = """
+ALTER TABLE lim_contact ADD COLUMN remark TEXT NOT NULL DEFAULT '';
+ALTER TABLE lim_contact ADD COLUMN group_tag TEXT NOT NULL DEFAULT '';
+ALTER TABLE lim_contact ADD COLUMN starred INTEGER NOT NULL DEFAULT 0
+    CHECK (starred IN (0, 1));
+ALTER TABLE lim_contact ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE lim_contact_request (
+    id BLOB NOT NULL PRIMARY KEY CHECK (length(id) = 16),
+    from_account BLOB NOT NULL REFERENCES lim_account(id),
+    to_account BLOB NOT NULL REFERENCES lim_account(id),
+    note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'rejected', 'canceled')),
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+) @strict@;
+
+CREATE UNIQUE INDEX lim_contact_request_pending ON lim_contact_request(from_account, to_account)
+    WHERE status = 'pending';
+CREATE INDEX lim_contact_request_incoming ON lim_contact_request(to_account, updated_at, id);
+CREATE INDEX lim_contact_request_outgoing ON lim_contact_request(from_account, updated_at, id);
+
+CREATE TABLE lim_block (
+    owner BLOB NOT NULL REFERENCES lim_account(id),
+    blocked BLOB NOT NULL REFERENCES lim_account(id),
+    created_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner, blocked)
+) @strict@;
+
+CREATE TABLE lim_account_prefs (
+    account BLOB NOT NULL PRIMARY KEY REFERENCES lim_account(id),
+    direct_policy TEXT NOT NULL DEFAULT 'everyone'
+        CHECK (direct_policy IN ('everyone', 'contacts_only')),
+    call_policy TEXT NOT NULL DEFAULT 'contacts_only'
+        CHECK (call_policy IN ('everyone', 'contacts_only', 'nobody')),
+    updated_at INTEGER NOT NULL DEFAULT 0
+) @strict@;
+"""
+
+
 def sql_id(value, postgres):
     encoded = value.to_bytes(16, "little").hex()
     return f"decode('{encoded}', 'hex')" if postgres else f"X'{encoded}'"
@@ -240,7 +281,7 @@ def migration_fixture(version, postgres):
     if version >= 3:
         schema = schema.replace("'host', 'direct', 'group'",
                                 "'host', 'direct', 'group', 'self', 'system'") + SCHEMA_V3_TABLES
-    if version == 4:
+    if version >= 4:
         schema = schema.replace("format IN (0, 1, 2)", "format IN (0, 1, 2, 3)").replace(
             "BETWEEN 1 AND 65536", "BETWEEN 1 AND 1048576") + SCHEMA_V4_ADDITIONS
         if postgres:
@@ -264,6 +305,8 @@ def migration_fixture(version, postgres):
                     SELECT RAISE(ABORT, 'conversation profile is immutable');
                 END;
             """
+    if version >= 5:
+        schema += SCHEMA_V5_ADDITIONS
     generation, account, device, credential, room, old_key, current_key = (
         sql_id(value, postgres) for value in (1, 2, 3, 4, 8, 11, 12)
     )
@@ -306,13 +349,13 @@ def migration_fixture(version, postgres):
             data += f"""
                 INSERT INTO lim_account(id, username, display_name)
                 VALUES ({sql_id(19, postgres)}, 'legacy_contact', 'Legacy contact');
-                INSERT INTO lim_contact VALUES ({account}, {sql_id(19, postgres)}, 7);
+                INSERT INTO lim_contact(owner, contact, created_at) VALUES ({account}, {sql_id(19, postgres)}, 7);
                 INSERT INTO lim_media(id, conversation, uploader_account, uploader_device,
                                       mime_type, size_bytes, complete)
                 VALUES ({sql_id(16, postgres)}, {room}, {account}, {device}, 'image/png', 3, 1);
                 INSERT INTO lim_media_chunk VALUES ({sql_id(16, postgres)}, 0, {payload});
             """
-        if version == 4:
+        if version >= 4:
             data += f"INSERT INTO lim_identity_key VALUES ({account}, {payload}, 8);"
     if postgres:
         return (schema + data).replace("BLOB", "BYTEA").replace("INTEGER", "BIGINT").replace(
@@ -325,7 +368,7 @@ def migration_queries(version, postgres):
     other = sql_id(17, postgres)
     missing_account = sql_id(18, postgres)
     wrong_size = "decode('00', 'hex')" if postgres else "X'00'"
-    queries = [("SELECT version FROM lim_metadata", "5"),
+    queries = [("SELECT version FROM lim_metadata", "6"),
                ("SELECT COUNT(*) FROM lim_event", "2"),
                ("SELECT COUNT(*) FROM lim_account", "2" if version >= 3 else "1"),
                ("SELECT COUNT(*) FROM lim_auth_session", "1" if version >= 2 else "0"),
@@ -333,7 +376,7 @@ def migration_queries(version, postgres):
                ("SELECT COUNT(*) FROM lim_contact_request", "0"),
                ("SELECT COUNT(*) FROM lim_block", "0"),
                ("SELECT COUNT(*) FROM lim_identity_key WHERE updated_at = 8",
-                "1" if version == 4 else "0"),
+                "1" if version >= 4 else "0"),
                ("SELECT COUNT(*) FROM lim_account_prefs", "0"),
                ("SELECT COUNT(*) FROM lim_contact WHERE created_at = 7 AND remark = '' "
                 "AND group_tag = '' AND starred = 0 AND updated_at = 0",
@@ -404,7 +447,7 @@ def run_demo(argv, **kwargs):
 
 
 def verify_sqlite_migrations(test, directory):
-    for version in (1, 2, 3, 4):
+    for version in (1, 2, 3, 4, 5):
         file = directory / f"schema-v{version}.db"
         with closing(sqlite3.connect(file)) as db:
             db.executescript(migration_fixture(version, False))
@@ -427,6 +470,14 @@ def verify_sqlite_migrations(test, directory):
                 assert "remark" not in {info[1] for info in
                                         db.execute("PRAGMA table_info(lim_contact)")}
                 db.execute("DROP TABLE lim_account_prefs")
+        if version == 5:
+            with closing(sqlite3.connect(file)) as db, db:
+                db.execute("CREATE TABLE lim_read_position(fixture INTEGER)")
+            run([test, "sqlite", file, "migration-reject"])
+            with closing(sqlite3.connect(file)) as db, db:
+                assert db.execute("SELECT version FROM lim_metadata").fetchone() == (5,)
+                assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'lim_login_email'").fetchall()
+                db.execute("DROP TABLE lim_read_position")
         argv = [test, "sqlite", file, "migration"]
         with ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(run, (argv, argv)))
@@ -443,7 +494,7 @@ def verify_sqlite_migrations(test, directory):
                 except sqlite3.IntegrityError:
                     continue
                 raise AssertionError(f"SQLite v{version} accepted: {query}")
-    print("SQLite v1/v2/v3/v4 → v5 migration, rollback, concurrent open and retained constraints verified",
+    print("SQLite v1–v5 → v6 migration, rollback, concurrent open and retained constraints verified",
           flush=True)
 
 
@@ -551,7 +602,7 @@ def postgres_sql(env, database, sql, *, check=True):
 
 
 def verify_postgres_migrations(test, env, execute):
-    for version in (1, 2, 3, 4):
+    for version in (1, 2, 3, 4, 5):
         database = f"lim_v{version}"
         execute(f"CREATE DATABASE {database} OWNER lim_app", "lim_fixture", "postgres")
         execute(migration_fixture(version, True), database=database)
@@ -571,6 +622,12 @@ def verify_postgres_migrations(test, env, execute):
             assert postgres_sql(env, database, "SELECT remark FROM lim_contact",
                                 check=False).returncode != 0
             execute("DROP TABLE lim_account_prefs", database=database)
+        if version == 5:
+            execute("CREATE TABLE lim_read_position(fixture INTEGER)", database=database)
+            run([test, "postgresql", connection, "migration-reject"], env=env)
+            assert postgres_sql(env, database, "SELECT version FROM lim_metadata").stdout.strip() == "5"
+            assert postgres_sql(env, database, "SELECT to_regclass('lim_login_email')").stdout.strip() == ""
+            execute("DROP TABLE lim_read_position", database=database)
         argv = [test, "postgresql", connection, "migration"]
         with ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(lambda args: run(args, env=env), (argv, argv)))
@@ -581,7 +638,7 @@ def verify_postgres_migrations(test, env, execute):
         for query in forbidden:
             rejected = postgres_sql(env, database, query, check=False)
             assert rejected.returncode != 0 and "ERROR:" in rejected.stderr, query
-    print("PostgreSQL v1/v2/v3/v4 → v5 migration, rollback, concurrent open and retained constraints verified",
+    print("PostgreSQL v1–v5 → v6 migration, rollback, concurrent open and retained constraints verified",
           flush=True)
 
 

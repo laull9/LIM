@@ -39,6 +39,12 @@ FailureInfo failure_info(Error code) {
         return {-32602, 400, "invalid_argument"};
     case UsernameTaken:
         return {-32009, 409, "username_taken"};
+    case EmailTaken:
+        return {-32009, 409, "email_taken"};
+    case IdentityInUse:
+        return {-32009, 409, "identity_in_use"};
+    case LoginTicketExpired:
+        return {-32001, 401, "login_ticket_expired"};
     case PayloadTooLarge:
         return {-32013, 413, "payload_too_large"};
     case ProfileMismatch:

@@ -103,9 +103,15 @@ export class MlsClient {
     return this.#registration
   }
 
-  async ownFingerprint() {
+  async enrollmentStatus() {
     const local = await db.mlsIdentities.get(this.#identityKey)
-    return local ? fingerprint(local.published.identity_pub_base64) : ''
+    return { role: !local ? 'new' : local.root ? 'root' : 'authorized',
+      fingerprint: local ? await fingerprint(local.published.identity_pub_base64) : '' }
+  }
+
+  enrollmentDevice(code: string) {
+    const result = enrollmentRequest.safeParse(this.#readCode(code))
+    return result.success && result.data[1] === this.#identity.account ? result.data[2] : ''
   }
 
   async enrollmentCode() {
@@ -569,9 +575,10 @@ export class MlsClient {
     }
   }
 
-  async rotate(conversation: Conversation, signal: AbortSignal, manual = false, addOwnDevices = false) {
+  async rotate(conversation: Conversation, signal: AbortSignal, manual = false, addOwnDevices: boolean | string = false) {
     const room = roomKey(this.#identity, conversation.conversation_id)
     const group = await db.mlsGroups.get(room)
+    if (!group && typeof addOwnDevices === 'string') throw new LimError('mls_state_unavailable')
     if (!group || (!manual && !group.pendingCommit && !conversation.rekey_required
       && Date.now() - group.updatedAt < rotationInterval)) return false
     const cursor = await position(room)
@@ -601,8 +608,14 @@ export class MlsClient {
       let add = new Map<string, KeyPackage>()
       if (addOwnDevices) {
         const local = directories.get(this.#identity.account)
+        if (typeof addOwnDevices === 'string') {
+          if (!local?.devices.some((entry) => entry.device_id === addOwnDevices && !entry.revoked && entry.expires_at > seconds())) {
+            throw new LimError('mls_target_pending')
+          }
+          if (ownDevices.has(addOwnDevices)) return undefined
+        }
         const expected = new Map(local?.devices.filter((entry) =>
-          !entry.revoked && entry.expires_at > seconds() && !ownDevices.has(entry.device_id))
+          (typeof addOwnDevices !== 'string' || entry.device_id === addOwnDevices) && !entry.revoked && entry.expires_at > seconds() && !ownDevices.has(entry.device_id))
           .map((entry) => [entry.device_id, this.#identity.account]))
         if (!expected.size) throw new LimError('mls_no_devices_to_add')
         add = await this.#claim(expected, directories, ownDevices, signal)

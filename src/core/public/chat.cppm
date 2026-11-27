@@ -95,7 +95,10 @@ enum class Error {
     CursorExpired,
     RecoveryRequired,
     Overloaded,
-    TemporarilyUnavailable
+    TemporarilyUnavailable,
+    EmailTaken,
+    IdentityInUse,
+    LoginTicketExpired
 };
 
 struct Failure {

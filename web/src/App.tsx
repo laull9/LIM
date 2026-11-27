@@ -1,11 +1,16 @@
 import {
-  ArrowRight, Bell, Bookmark, Cable, Download, Eye, EyeOff, Loader2, LogIn, Monitor, Radio,
-  TriangleAlert, UserPlus, X,
+  ArrowRight, Cable, Download, Eye, EyeOff, Loader2, LogIn, Monitor, Radio,
+  TriangleAlert, X,
 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { Button } from './components/ui/button'
 import { Input } from './components/ui/input'
+import { HistorySearch } from './components/HistorySearch'
+import { GithubReturn } from './components/GithubReturn'
+import { DeviceEnrollment } from './components/DeviceEnrollment'
+import { LoginMethods } from './components/LoginMethods'
+import { githubCallback, startGithub } from './chat/github'
 import { CallOverlay } from './components/CallOverlay'
 import { ContactView } from './components/ContactView'
 import { ChatHeader } from './components/ChatHeader'
@@ -16,15 +21,16 @@ import { Rail } from './components/Rail'
 import { Sidebar } from './components/Sidebar'
 import { WaveLine, WaveMark, WaveStack } from './components/WaveDecor'
 import { contactName } from './chat/naming'
+import { useAccountSearch } from './chat/contacts'
 import { ChatProvider } from './chat/store'
 import { useChat } from './chat/chat-context'
 import { useMediaDownload, useMediaUrl } from './chat/media'
 import {
-  clearSavedAuth, identityFromAuth, loadSavedAuth, rotateAuth, saveAuth,
-  stableDeviceId, browserDeviceName,
+  AUTH_STORAGE_KEY, clearSavedAuth, connectAccount, identityFromAuth, loadSavedAuth, rememberAccountDevice,
+  rotateAuth, saveAuth, validEmail,
 } from './chat/auth'
-import { LimClient, explain, login as loginAccount, register as registerAccount, sessionEnded } from './chat/protocol'
-import type { Account, AuthResult, Device, Identity } from './chat/protocol'
+import { LimClient, LimError, explain, providers, sessionEnded, utf8Length, uuid } from './chat/protocol'
+import type { Account, AuthResult, Device, Identity, Providers } from './chat/protocol'
 import { clearCachedChats } from './chat/storage'
 import styles from './App.module.css'
 
@@ -36,6 +42,18 @@ interface Session {
 }
 
 type EntryMode = 'login' | 'register' | 'device'
+const CLEAR_DEVICE_KEY = 'lim.pending-device-cleanup'
+type CacheOwner = Pick<Identity, 'account' | 'device'>
+const cacheLock = (device: string) => `lim-device-cache/${device}`
+
+function pendingCleanup(): CacheOwner | null {
+  try {
+    const target = JSON.parse(sessionStorage.getItem(CLEAR_DEVICE_KEY) ?? 'null')
+    return uuid.safeParse(target?.account).success && uuid.safeParse(target?.device).success ? target : null
+  } catch {
+    return null
+  }
+}
 
 /* ───────────────── 入口 ───────────────── */
 
@@ -46,28 +64,55 @@ function Connect({ issue, enterAccount, enterDevice }: {
 }) {
   const [mode, setMode] = useState<EntryMode>('login')
   const [username, setUsername] = useState('')
+  const [email, setEmail] = useState('')
+  const [emailAvailable, setEmailAvailable] = useState<boolean>()
+  const [github, setGithub] = useState<Providers['github']>()
+  const [discoveryFailed, setDiscoveryFailed] = useState(false)
+  const [discoveryTry, setDiscoveryTry] = useState(0)
+  useEffect(() => {
+    const controller = new AbortController()
+    void providers(controller.signal).then((result) => {
+      if (!controller.signal.aborted) { setGithub(result.github); setEmailAvailable(result.email); setDiscoveryFailed(false) }
+    }).catch((caught: unknown) => {
+      if (controller.signal.aborted) return
+      const legacy = caught instanceof LimError && caught.kind === 'unsupported_rpc'
+      if (legacy) setEmailAvailable(false)
+      setDiscoveryFailed(!legacy)
+    })
+    return () => controller.abort()
+  }, [discoveryTry])
   const [password, setPassword] = useState('')
   const [displayName, setDisplayName] = useState('')
   const [token, setToken] = useState('')
   const [visible, setVisible] = useState(false)
   const [error, setError] = useState('')
+  const [invalidField, setInvalidField] = useState('')
   const [busy, setBusy] = useState(false)
   const request = useRef<AbortController | null>(null)
+  const loginLabel = emailAvailable === false ? '用户名' : '用户名或邮箱'
 
   useEffect(() => () => request.current?.abort(), [])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (busy) return
+    const form = event.currentTarget
+    function invalid(field: string, message: string) {
+      setInvalidField(field)
+      setError(message)
+      form.querySelector<HTMLInputElement>(`#${field}`)?.focus()
+    }
     request.current?.abort()
     const controller = new AbortController()
     request.current = controller
     setBusy(true)
     setError('')
+    setInvalidField('')
     try {
       if (mode === 'device') {
         const value = token.trim()
         if (!/^[0-9a-f]{64}$/.test(value)) {
-          setError('请输入 64 位小写十六进制设备令牌。')
+          invalid('token', '请输入 64 位小写十六进制设备令牌。')
           return
         }
         const client = new LimClient(value)
@@ -75,21 +120,35 @@ function Connect({ issue, enterAccount, enterDevice }: {
         if (!controller.signal.aborted) enterDevice(value, identity)
         return
       }
-      const common = {
-        username: username.trim(),
-        password,
-        device_id: stableDeviceId(),
-        device_name: browserDeviceName(),
+      const name = username.trim()
+      if (mode === 'login' && name.includes('@') && emailAvailable === false) {
+        invalid('username', '此服务使用用户名登录，请填写你的 LIM 用户名。')
+        return
       }
-      const auth = mode === 'register'
-        ? await registerAccount({
-          ...common,
-          display_name: displayName.trim() || common.username,
-        }, controller.signal)
-        : await loginAccount(common, controller.signal)
+      if (mode === 'login' && name.includes('@') ? !validEmail(name) : !/^[A-Za-z0-9_]{3,24}$/.test(name)) {
+        invalid('username', mode === 'login' ? `请填写有效的${loginLabel}。` : '用户名需要 3–24 个英文字母、数字或下划线。')
+        return
+      }
+      if (mode === 'register' && email.trim() && !validEmail(email.trim())) {
+        invalid('register-email', '请填写完整的邮箱地址，或留空。')
+        return
+      }
+      const encoder = new TextEncoder()
+      const passwordBytes = encoder.encode(password).length
+      if (passwordBytes < 8 || passwordBytes > 128) {
+        invalid('password', '密码需要 8–128 个 UTF-8 字节，一个汉字通常占 3 个字节。')
+        return
+      }
+      const display = mode === 'register' ? displayName.trim() || name : undefined
+      if (display && encoder.encode(display).length > 48) {
+        invalid('display-name', '昵称最多 48 个 UTF-8 字节，约 16 个汉字。')
+        return
+      }
+      const auth = await connectAccount(name, password, display, controller.signal, mode === 'register' && emailAvailable ? email.trim() : undefined)
       if (!controller.signal.aborted) enterAccount(auth)
     } catch (caught) {
-      if (!controller.signal.aborted) setError(explain(caught))
+      if (!controller.signal.aborted) setError(mode === 'login' && caught instanceof LimError && caught.kind === 'unauthenticated'
+        ? `登录失败，请核对密码和${loginLabel}。` : explain(caught))
     } finally {
       if (!controller.signal.aborted) setBusy(false)
     }
@@ -108,8 +167,8 @@ function Connect({ issue, enterAccount, enterDevice }: {
 
         <div className={styles.claim}>
           <WaveLine className="mb-6 w-24 text-tide" />
-          <h1>用人名，<br />而不是设备号。</h1>
-          <p>注册一次账号，浏览器会自动登记为你的设备。登录后可在不同设备查看会话目录。端到端加密会话需要单独授权设备。</p>
+          <h1>找到朋友，<br />继续聊天。</h1>
+          <p>使用同一账号，可以在电脑和手机之间继续阅读。加密会话会提示你授权新设备。</p>
         </div>
 
         <div className={styles.caption}>
@@ -126,43 +185,57 @@ function Connect({ issue, enterAccount, enterDevice }: {
           <h2 id="connect-title">{mode === 'device' ? '连接受控设备' : mode === 'register' ? '创建账号' : '登录账号'}</h2>
           <p>
             {mode === 'device'
-              ? '开发或受控集成可继续使用服务端预配置的设备令牌。'
-              : '账号用于找人和聊天；当前浏览器会自动登记为一台设备。'}
+              ? '输入管理员为这台设备分配的令牌。'
+              : mode === 'register' ? (emailAvailable ? '朋友可以用用户名找到你。登录邮箱仅自己可见。' : '朋友可以用用户名找到你。')
+                : `用${loginLabel}登录，继续上次的会话。`}
           </p>
 
-          <div className="mt-1 grid grid-cols-3 gap-1 rounded-xl bg-muted p-1" role="tablist" aria-label="登录方式">
-            {([['login', '登录'], ['register', '注册'], ['device', '设备令牌']] as const).map(([key, label]) => (
+          {mode !== 'device' && <div className="mt-1 grid grid-cols-2 gap-1 rounded-xl bg-muted p-1" role="tablist" aria-label="登录方式">
+            {([['login', '登录'], ['register', '注册']] as const).map(([key, label]) => (
               <button
                 key={key}
                 type="button"
                 role="tab"
+                disabled={busy}
                 aria-selected={mode === key}
                 className={`rounded-lg px-2 py-1.5 text-xs font-bold transition-colors ${mode === key ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}
-                onClick={() => { setMode(key); setError('') }}
+                onClick={() => { setMode(key); setError(''); setVisible(false) }}
               >
                 {label}
               </button>
             ))}
-          </div>
+          </div>}
 
           {mode !== 'device' ? (
             <>
-              <label htmlFor="username">用户名</label>
+              <label htmlFor="username">{mode === 'register' ? '用户名' : loginLabel}</label>
               <Input id="username" autoComplete="username" autoCapitalize="off" spellCheck={false}
-                placeholder="3–24 位字母、数字或下划线" value={username}
+                placeholder={mode === 'register' ? '3–24 位字母、数字或下划线' : `输入${loginLabel}`} value={username}
+                aria-invalid={Boolean(error) && invalidField === 'username'}
+                aria-describedby={error && invalidField === 'username' ? 'connect-error' : undefined}
                 onChange={(event) => { setUsername(event.target.value); setError('') }} />
               {mode === 'register' && (
                 <>
+                  {emailAvailable && <>
+                  <label htmlFor="register-email">登录邮箱（选填）</label>
+                  <Input id="register-email" type="email" autoComplete="email" placeholder="name@example.com" value={email}
+                    aria-invalid={invalidField === 'register-email' && Boolean(error)}
+                    aria-describedby={error && invalidField === 'register-email' ? 'connect-error' : undefined}
+                    onChange={(event) => { setEmail(event.target.value); setError('') }} />
+                  </>}
                   <label htmlFor="display-name">昵称</label>
-                  <Input id="display-name" autoComplete="nickname" placeholder="别人看到的名字"
+                  <Input id="display-name" autoComplete="nickname" placeholder="选填，留空使用用户名"
+                    aria-invalid={Boolean(error) && invalidField === 'display-name'}
+                    aria-describedby={error && invalidField === 'display-name' ? 'connect-error' : undefined}
                     value={displayName} onChange={(event) => { setDisplayName(event.target.value); setError('') }} />
                 </>
               )}
               <label htmlFor="password">密码</label>
               <div className={styles.token}>
                 <Input id="password" autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                  placeholder="至少 8 位" type={visible ? 'text' : 'password'} value={password}
-                  aria-invalid={Boolean(error)}
+                  placeholder={mode === 'register' ? '8–128 个 UTF-8 字节' : '输入密码'} type={visible ? 'text' : 'password'} value={password}
+                  aria-invalid={Boolean(error) && invalidField === 'password'}
+                  aria-describedby={error && invalidField === 'password' ? 'connect-error' : undefined}
                   onChange={(event) => { setPassword(event.target.value); setError('') }} />
                 <Button type="button" variant="ghost" size="icon"
                   aria-label={visible ? '隐藏密码' : '显示密码'} aria-pressed={visible}
@@ -177,7 +250,9 @@ function Connect({ issue, enterAccount, enterDevice }: {
               <div className={styles.token}>
                 <Input id="token" autoComplete="off" autoCapitalize="off" spellCheck={false}
                   placeholder="粘贴 64 位设备令牌" type={visible ? 'text' : 'password'} value={token}
-                  aria-invalid={Boolean(error)} onChange={(event) => { setToken(event.target.value); setError('') }} />
+                  aria-invalid={Boolean(error) && invalidField === 'token'}
+                  aria-describedby={error && invalidField === 'token' ? 'connect-error' : undefined}
+                  onChange={(event) => { setToken(event.target.value); setError('') }} />
                 <Button type="button" variant="ghost" size="icon"
                   aria-label={visible ? '隐藏令牌' : '显示令牌'} aria-pressed={visible}
                   onClick={() => setVisible(!visible)}>
@@ -197,7 +272,16 @@ function Connect({ issue, enterAccount, enterDevice }: {
             {busy ? <><Loader2 className="animate-spin" /> 正在连接…</> : <>{mode === 'register' ? '创建并进入' : '进入会话'} <ArrowRight /></>}
           </Button>
 
-          <p className={styles.note}><Eye size={13} aria-hidden="true" /> 会话信息会标明端到端加密或宿主可读模式。</p>
+          {github && mode !== 'device' && <Button type="button" variant="secondary" disabled={busy}
+            onClick={() => { setBusy(true); setError(''); void startGithub(github).catch((caught: unknown) => {
+              setBusy(false); setError(explain(caught))
+            }) }}>使用 GitHub 登录</Button>}
+          {discoveryFailed && mode !== 'device' && <button type="button" className="text-xs text-muted-foreground underline"
+            onClick={() => setDiscoveryTry((old) => old + 1)}>其他登录方式未加载，重试</button>}
+          <button type="button" disabled={busy} className="justify-self-start text-xs font-semibold text-muted-foreground underline"
+            onClick={() => { setMode(mode === 'device' ? 'login' : 'device'); setVisible(false); setError('') }}>
+            {mode === 'device' ? '返回账号登录' : '使用设备令牌'}
+          </button>
         </form>
       </section>
     </main>
@@ -207,10 +291,17 @@ function Connect({ issue, enterAccount, enterDevice }: {
 /* ───────────────── 账号工作区弹层 ───────────────── */
 
 function Panel({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useLayoutEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => element.close()
+  }, [])
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm"
+    <dialog ref={dialog} aria-label={title} onCancel={(event) => { event.preventDefault(); close() }}
+      className="fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none items-center justify-center bg-transparent p-4 open:flex backdrop:bg-black/45 backdrop:backdrop-blur-sm"
       onMouseDown={(event) => { if (event.target === event.currentTarget) close() }}>
-      <section role="dialog" aria-modal="true" aria-label={title}
+      <section
         className="max-h-[min(80dvh,680px)] w-full max-w-lg overflow-y-auto rounded-3xl border border-border bg-card p-5 text-foreground shadow-2xl">
         <header className="mb-4 flex items-center justify-between gap-4">
           <h2 className="text-lg font-extrabold tracking-tight">{title}</h2>
@@ -218,56 +309,49 @@ function Panel({ title, children, close }: { title: string; children: ReactNode;
         </header>
         {children}
       </section>
-    </div>
+    </dialog>
   )
 }
 
-function NewChatPanel({ close }: { close: () => void }) {
-  const { client, identity, contacts, remarks, createChat, openSelfChat } = useChat()
+function NewChatPanel({ mode, close }: { mode: 'new' | 'group' | 'add-friend'; close: () => void }) {
+  const { client, identity, contacts, remarks, createChat, selectContact, setNav, blockedAccounts, outgoingRequests } = useChat()
+  const group = mode === 'group'
+  const findingFriend = mode === 'add-friend'
+  const heading = group ? '创建群聊' : findingFriend ? '加好友' : '发起私聊'
   const [query, setQuery] = useState('')
-  const [users, setUsers] = useState<Account[]>([])
+  const { normalized, result, retrySearch } = useAccountSearch(client, identity.generation, query)
   const [selected, setSelected] = useState<Account[]>([])
   const [title, setTitle] = useState('')
   const [profile, setProfile] = useState<'mls' | 'host'>('mls')
   const [busy, setBusy] = useState(false)
   const [issue, setIssue] = useState('')
 
-  const visibleUsers = query.trim() ? users : contacts
-
-  useEffect(() => {
-    if (query.trim().length < 1) return
-    const controller = new AbortController()
-    const timer = window.setTimeout(() => {
-      void client.searchAccounts(identity.generation, query.trim(), controller.signal)
-        .then((result) => {
-          if (!controller.signal.aborted) {
-            setUsers(result.users.filter((user) => user.account !== identity.account))
-            setIssue('')
-          }
-        })
-        .catch((error: unknown) => {
-          if (!controller.signal.aborted) setIssue(explain(error))
-        })
-    }, 220)
-    return () => { window.clearTimeout(timer); controller.abort() }
-  }, [client, identity.account, identity.generation, query])
+  const visibleUsers = normalized ? result?.users.filter((user) => user.account !== identity.account) ?? [] : findingFriend ? [] : contacts
 
   function toggle(user: Account) {
+    if (findingFriend) {
+      setNav('contacts')
+      selectContact(blockedAccounts.some((entry) => entry.account === user.account) ? { kind: 'blocks' }
+        : { kind: contacts.some((entry) => entry.account === user.account) ? 'contact' : 'request', account: user })
+      close()
+      return
+    }
+    if (!group) { setSelected((current) => current[0]?.account === user.account ? [] : [user]); return }
     setSelected((current) => current.some((entry) => entry.account === user.account)
       ? current.filter((entry) => entry.account !== user.account)
       : [...current, user])
   }
 
   async function create() {
-    if (selected.length === 0 || busy) return
-    if (selected.length > 1 && !title.trim()) {
-      setIssue('请给小群起一个名字。')
+    if (busy || selected.length < (group ? 2 : 1)) return
+    if (group && (!title.trim() || utf8Length(title.trim()) > 64)) {
+      setIssue('请填写群名称，最多 64 个 UTF-8 字节，约 21 个汉字。')
       return
     }
     setBusy(true)
     setIssue('')
     try {
-      await createChat(selected.map((user) => user.account), selected.length > 1 ? title.trim() : undefined, profile)
+      await createChat(selected.map((user) => user.account), group ? title.trim() : undefined, profile)
       close()
     } catch (error) {
       setIssue(explain(error))
@@ -277,41 +361,48 @@ function NewChatPanel({ close }: { close: () => void }) {
   }
 
   return (
-    <Panel title="发起聊天" close={close}>
-      <button
-        type="button"
-        onClick={() => { void openSelfChat(); close() }}
-        className="mb-3 flex w-full items-center gap-3 rounded-2xl bg-muted px-3 py-2.5 text-left transition-colors hover:bg-accent"
-      >
-        <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-tide text-white">
-          <Bookmark size={16} />
-        </span>
-        <span className="min-w-0 flex-1">
-          <strong className="block text-sm">与自己对话（我的随手记）</strong>
-          <small className="block text-xs text-muted-foreground">私人笔记、语音、照片与文件多设备同步</small>
-        </span>
-        <ArrowRight size={15} className="text-muted-foreground" />
-      </button>
+    <Panel title={heading} close={close}>
+      {group && <div className="mb-3 grid gap-1.5">
+        <label htmlFor="group-title" className="text-xs font-bold">群名称</label>
+        <Input id="group-title" autoFocus placeholder="为群聊取个名字" value={title} onChange={(event) => setTitle(event.target.value)} />
+        <p className="text-xs text-muted-foreground">选择 2 至 255 位成员，已选 {selected.length} 位。</p>
+      </div>}
       <label htmlFor="people-search" className="text-xs font-bold">按用户名或昵称找人</label>
-      <Input id="people-search" value={query} autoFocus placeholder="输入用户名或昵称搜索…"
+      <Input id="people-search" value={query} autoFocus={!group} placeholder="输入用户名或昵称搜索…"
         onChange={(event) => setQuery(event.target.value)} className="mt-1.5" />
       <div className="mt-3 max-h-56 overflow-y-auto rounded-xl border border-border">
-        {visibleUsers.length === 0 ? (
+        {normalized && !result ? (
+          <p role="status" className="p-4 text-center text-xs text-muted-foreground">正在搜索…</p>
+        ) : normalized && result?.issue ? (
+          <div role="alert" className="p-3 text-xs text-destructive">{result.issue}
+            <Button variant="link" size="sm" onClick={retrySearch}>重试搜索</Button>
+          </div>
+        ) : visibleUsers.length === 0 ? (
           <p className="p-4 text-center text-xs text-muted-foreground">
-            {query.trim() ? '没有匹配的用户。' : '暂无联系人，输入用户名或昵称搜索账号。'}
+            {normalized ? '没有匹配的用户。' : findingFriend ? '输入朋友的用户名或昵称，选择账号后可以填写申请附言。'
+              : group ? '暂无联系人，输入用户名或昵称即可选择群成员。' : '暂无联系人，输入用户名或昵称即可发起私聊。'}
           </p>
-        ) : visibleUsers.map((user) => (
-          <button key={user.account} type="button" onClick={() => toggle(user)}
+        ) : visibleUsers.map((user) => {
+          const chosen = selected.some((entry) => entry.account === user.account)
+          const blocked = blockedAccounts.some((entry) => entry.account === user.account)
+          const disabled = busy || (group && selected.length >= 255 && !chosen) || (mode === 'new' && blocked)
+          return (
+          <button key={user.account} disabled={disabled} type="button" aria-pressed={findingFriend ? undefined : chosen} onClick={() => toggle(user)}
             className="flex w-full items-center justify-between gap-3 border-b border-border px-3 py-2.5 text-left last:border-b-0 hover:bg-accent">
             <span className="min-w-0">
               <strong className="block truncate text-sm">{contactName(user, remarks)}</strong>
               <small className="block truncate text-xs text-muted-foreground">@{user.username}</small>
             </span>
-            <span className={`grid size-5 place-items-center rounded-full border ${selected.some((entry) => entry.account === user.account) ? 'border-tide bg-tide text-white' : 'border-border'}`}>
-              {selected.some((entry) => entry.account === user.account) ? '✓' : ''}
-            </span>
+            {findingFriend || (blocked && !group) ? <small className="text-muted-foreground">{
+              blocked ? '已拉黑'
+                : contacts.some((entry) => entry.account === user.account) ? '已是好友'
+                  : outgoingRequests.some((entry) => entry.to_account === user.account && entry.status === 'pending') ? '已申请' : '加好友'
+            }</small> : <span className={`grid size-5 place-items-center rounded-full border ${chosen ? 'border-tide bg-tide text-white' : 'border-border'}`}>
+              {chosen ? '✓' : ''}
+            </span>}
           </button>
-        ))}
+          )
+        })}
       </div>
       {selected.length > 0 && (
         <div className="mt-3 flex flex-wrap gap-1.5">
@@ -323,13 +414,7 @@ function NewChatPanel({ close }: { close: () => void }) {
           ))}
         </div>
       )}
-      {selected.length > 1 && (
-        <>
-          <label htmlFor="group-title" className="mt-4 block text-xs font-bold">群名称</label>
-          <Input id="group-title" value={title} placeholder="给这段对话一个名字"
-            onChange={(event) => setTitle(event.target.value)} className="mt-1.5" />
-        </>
-      )}
+      {!findingFriend && <>
       <fieldset className="mt-4 grid gap-1.5" disabled={busy}>
         <legend className="mb-1.5 text-xs font-bold">会话模式</legend>
         <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-border px-3 py-2 text-xs">
@@ -344,96 +429,28 @@ function NewChatPanel({ close }: { close: () => void }) {
         </label>
       </fieldset>
       {issue && <p role="alert" className="mt-3 text-xs font-bold text-destructive">{issue}</p>}
-      <Button type="button" className="mt-4 w-full justify-between" disabled={busy || selected.length === 0}
+      <Button type="button" className="mt-4 w-full justify-between" disabled={busy || selected.length < (group ? 2 : 1) || (group && !title.trim())}
         onClick={() => void create()}>
-        {busy ? <><Loader2 className="animate-spin" /> 正在创建…</> : <>{selected.length > 1 ? '创建小群' : '开始私聊'} <ArrowRight /></>}
+        {busy ? <><Loader2 className="animate-spin" /> 正在创建…</> : <>{group ? '创建群聊' : '开始私聊'} <ArrowRight /></>}
       </Button>
+      </>}
     </Panel>
   )
 }
 
-function DeviceIdentity() {
-  const { mls } = useChat()
-  const [fingerprint, setFingerprint] = useState('')
-  const [input, setInput] = useState('')
-  const [output, setOutput] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [issue, setIssue] = useState('')
-
-  useEffect(() => {
-    let cancelled = false
-    void mls.ownFingerprint().then((value) => {
-      if (!cancelled) setFingerprint(value)
-    }).catch((error: unknown) => {
-      if (!cancelled) setIssue(explain(error))
-    })
-    return () => { cancelled = true }
-  }, [mls])
-
-  async function submitCode() {
-    setBusy(true)
-    setIssue('')
-    setOutput('')
-    const signal = new AbortController().signal
-    try {
-      if (fingerprint) {
-        setOutput(await mls.authorizeDevice(input, signal))
-      } else if (input.trim()) {
-        await mls.importAuthorization(input, signal)
-        setFingerprint(await mls.ownFingerprint())
-        setInput('')
-      } else {
-        setOutput(await mls.enrollmentCode())
-      }
-    } catch (error) {
-      setIssue(explain(error))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <details className="mt-4 rounded-xl border border-border px-3 py-2 text-xs">
-      <summary className="cursor-pointer font-bold">MLS 设备授权与本机安全码</summary>
-      <div className="mt-3 space-y-2">
-        {fingerprint ? (
-          <>
-            <p className="text-muted-foreground">通过可信渠道，把本机安全码交给联系人核对。</p>
-            <code className="block select-all break-words text-[10px]">{fingerprint.match(/.{1,4}/g)?.join(' ')}</code>
-            <p className="text-muted-foreground">在新设备生成申请码，核对设备归属后粘贴至此，生成授权码。</p>
-          </>
-        ) : (
-          <p className="text-muted-foreground">新设备可生成申请码，交给你的身份登记设备。收到授权码后粘贴至此。</p>
-        )}
-        <label htmlFor="device-authorization-code" className="font-bold">{fingerprint ? '新设备申请码' : '登记设备发来的授权码'}</label>
-        <Input id="device-authorization-code" value={input} onChange={(event) => setInput(event.target.value)}
-          autoComplete="off" spellCheck={false} />
-        <Button variant="secondary" size="sm" disabled={busy || (Boolean(fingerprint) && !input.trim())}
-          onClick={() => void submitCode()}>
-          {busy ? '处理中…' : fingerprint ? '签发授权码' : input.trim() ? '导入授权码' : '生成申请码'}
-        </Button>
-        {output && (
-          <code className="block select-all break-all rounded-md bg-muted p-2 text-[10px]" role="status">
-            {output}
-          </code>
-        )}
-        {issue && <p role="alert" className="text-destructive">{issue}</p>}
-      </div>
-    </details>
-  )
-}
-
-function DevicesPanel({ close }: { close: () => void }) {
+function DevicesPanel({ close, enroll }: { close: () => void; enroll: boolean }) {
+  const [section, setSection] = useState<'devices' | 'logins' | 'enroll'>(enroll ? 'enroll' : 'devices')
   const { client, identity, logout, refresh } = useChat()
-  const [devices, setDevices] = useState<Device[]>([])
+  const [devices, setDevices] = useState<Device[] | null>(null)
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [revoke, setRevoke] = useState<Device | null>(null)
   const [busy, setBusy] = useState('')
   const [issue, setIssue] = useState('')
 
   const load = useCallback(async (signal: AbortSignal) => {
     try {
       const result = await client.listDevices(identity.generation, signal)
-      setDevices(result.devices)
-      setIssue('')
+      if (!signal.aborted) { setDevices(result.devices); setIssue('') }
     } catch (error) {
       if (!signal.aborted) setIssue(explain(error))
     }
@@ -450,6 +467,7 @@ function DevicesPanel({ close }: { close: () => void }) {
     setIssue('')
     try {
       await client.removeDevice(identity.generation, device.device_id, new AbortController().signal)
+      setRevoke(null)
       if (device.device_id === identity.device) {
         await logout()
         close()
@@ -467,11 +485,12 @@ function DevicesPanel({ close }: { close: () => void }) {
   async function logoutAndClear() {
     setBusy('clear')
     try {
-      await clearCachedChats()
+      sessionStorage.setItem(CLEAR_DEVICE_KEY, JSON.stringify({ account: identity.account, device: identity.device }))
       await logout()
-      close()
-    } catch (error) {
-      setIssue(explain(error))
+      // Start cleanup in a fresh document, after all old sync and crypto writers have stopped.
+      window.location.replace('/')
+    } catch {
+      setIssue('无法开始清理，请检查浏览器存储权限后重试。')
     } finally {
       setBusy('')
     }
@@ -483,8 +502,18 @@ function DevicesPanel({ close }: { close: () => void }) {
         <strong className="block font-extrabold">{identity.display_name || (identity.username ? `@${identity.username}` : '受控设备')}</strong>
         <span className="mt-0.5 block break-all font-mono text-[10px] text-muted-foreground">{identity.account}</span>
       </div>
+      <nav aria-label="账号设置" className="mt-3 flex flex-wrap gap-1">
+        <Button size="sm" variant={section === 'devices' ? 'default' : 'secondary'} aria-pressed={section === 'devices'} onClick={() => setSection('devices')}>设备管理</Button>
+        {identity.username && <Button size="sm" variant={section === 'logins' ? 'default' : 'secondary'} aria-pressed={section === 'logins'} onClick={() => setSection('logins')}>登录方式</Button>}
+        <Button size="sm" variant={section === 'enroll' ? 'default' : 'secondary'} aria-pressed={section === 'enroll'} onClick={() => setSection('enroll')}>加密授权</Button>
+      </nav>
+      {section === 'logins' ? <LoginMethods /> : section === 'enroll' ? <DeviceEnrollment devices={devices ?? []} refreshDevices={load} /> : <>
       <div className="mt-3 max-h-72 overflow-y-auto rounded-xl border border-border">
-        {devices.length === 0 ? (
+        {devices === null ? (
+          <p role="status" className="p-4 text-center text-xs text-muted-foreground">
+            {issue ? '设备列表未加载。' : '正在加载设备…'}
+          </p>
+        ) : devices.length === 0 ? (
           <p className="p-4 text-center text-xs text-muted-foreground">暂无设备记录。</p>
         ) : devices.map((device) => (
           <div key={device.device_id} className="flex items-center gap-3 border-b border-border px-3 py-2.5 last:border-b-0">
@@ -496,21 +525,34 @@ function DevicesPanel({ close }: { close: () => void }) {
             {device.device_id === identity.device && <span className="rounded-full bg-tide/15 px-2 py-0.5 text-[10px] font-bold text-tide">当前</span>}
             {device.revoked
               ? <span className="text-[10px] font-bold text-destructive">已撤销</span>
-              : <Button size="sm" variant="ghost" disabled={busy === device.device_id}
-                onClick={() => void remove(device)}>撤销</Button>}
+              : <Button size="sm" variant="ghost" disabled={Boolean(busy)}
+                onClick={() => { setConfirmClear(false); setRevoke(device) }}>撤销</Button>}
           </div>
         ))}
       </div>
-      <DeviceIdentity />
+      {revoke && <div className="mt-3 grid gap-2 rounded-xl border border-border p-3 text-sm">
+        <p>撤销「{revoke.name}」后，这台设备将退出登录，加密会话需要更新群密钥。</p>
+        <div className="flex gap-2">
+          <Button variant="secondary" size="sm" disabled={Boolean(busy)} onClick={() => setRevoke(null)}>取消</Button>
+          <Button variant="destructive" size="sm" disabled={Boolean(busy)} onClick={() => void remove(revoke)}>确认撤销设备</Button>
+        </div>
+      </div>}
       {issue && <p role="alert" className="mt-3 text-xs font-bold text-destructive">{issue}</p>}
       <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-        撤销设备会结束该设备的登录，并阻止它继续读取会话。退出登录只结束当前访问会话；清除本机缓存会删除此浏览器保存的消息、MLS 设备身份与解密状态。
+        退出后保留此账号在本机的消息和设备身份，方便下次登录。
       </p>
       <div className="mt-4 flex flex-col gap-2">
-        <Button variant="secondary" onClick={() => void logout()}><LogIn /> 退出当前登录</Button>
-        <Button variant="ghost" className="justify-start text-destructive" disabled={busy === 'clear'}
-          onClick={() => void logoutAndClear()}>退出并清除本机缓存</Button>
+        <Button variant="secondary" disabled={Boolean(busy)} onClick={() => { setBusy('logout'); void logout() }}><LogIn /> 退出当前登录</Button>
+        {confirmClear ? <div className="grid gap-2 rounded-xl border border-border p-3 text-sm">
+          <p>将删除此账号在本浏览器的消息、草稿、待发消息和 MLS 密钥。若这里保存着唯一的身份签发密钥，清除后将无法再用它授权新设备。</p>
+          <div className="flex gap-2">
+            <Button variant="secondary" size="sm" disabled={Boolean(busy)} onClick={() => setConfirmClear(false)}>取消</Button>
+            <Button variant="destructive" size="sm" disabled={Boolean(busy)} onClick={() => void logoutAndClear()}>确认退出并清除</Button>
+          </div>
+        </div> : <Button variant="ghost" className="justify-start text-destructive" disabled={Boolean(busy)}
+          onClick={() => { setRevoke(null); setConfirmClear(true) }}>退出并清除此账号的本机数据</Button>}
       </div>
+      </>}
     </Panel>
   )
 }
@@ -518,8 +560,9 @@ function DevicesPanel({ close }: { close: () => void }) {
 function Workspace() {
   const { workspace, setWorkspace } = useChat()
   const close = () => setWorkspace('none')
-  if (workspace === 'new') return <NewChatPanel close={close} />
-  if (workspace === 'devices') return <DevicesPanel close={close} />
+  if (workspace === 'new' || workspace === 'group' || workspace === 'add-friend') return <NewChatPanel key={workspace} mode={workspace} close={close} />
+  if (workspace === 'history') return <Panel title="查找聊天记录" close={close}><HistorySearch close={close} /></Panel>
+  if (workspace === 'devices' || workspace === 'enroll') return <DevicesPanel enroll={workspace === 'enroll'} close={close} />
   return null
 }
 
@@ -580,7 +623,6 @@ function LightboxOverlay() {
 /* ───────────────── 工作区 ───────────────── */
 
 function EmptyRoom() {
-  const { openSelfChat, openSystemChat, setWorkspace } = useChat()
   return (
     <div className={styles.empty}>
       <svg viewBox="0 0 160 80" className={styles.emptyWaves} aria-hidden="true">
@@ -588,18 +630,7 @@ function EmptyRoom() {
         <path d="M0 58c13-14 27-14 40 0s27 14 40 0 27-14 40 0 27 14 40 0" fill="none" stroke="var(--coral)" strokeWidth="3" strokeLinecap="round" opacity=".75" />
       </svg>
       <h2>选择一段对话</h2>
-      <p>你可以立即打开「系统消息」或「与自己对话」，也可以搜索用户名添加联系人并发起私聊或小群。</p>
-      <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-        <Button variant="default" onClick={() => void openSelfChat()}>
-          <Bookmark size={15} /> 与自己对话
-        </Button>
-        <Button variant="secondary" onClick={openSystemChat}>
-          <Bell size={15} /> 查看系统消息
-        </Button>
-        <Button variant="secondary" onClick={() => setWorkspace('new')}>
-          <UserPlus size={15} /> 找人聊天
-        </Button>
-      </div>
+      <p>从会话列表选择聊天，或使用「加好友」「创建群聊」开始联系。</p>
     </div>
   )
 }
@@ -626,7 +657,7 @@ function Shell() {
           )}
 
           {showContacts ? <ContactView /> : showChat && active ? (
-            <>
+            <Fragment key={active.conversation_id}>
               <ChatHeader />
               {issue && (
                 <div className={styles.notice} role="status">
@@ -643,8 +674,8 @@ function Shell() {
                 </div>
               )}
               <MessageList />
-              <Composer key={active.conversation_id} />
-            </>
+              <Composer />
+            </Fragment>
           ) : (
             <EmptyRoom />
           )}
@@ -658,27 +689,100 @@ function Shell() {
   )
 }
 
-function Booting() {
+function Booting({ children }: { children?: ReactNode }) {
   return (
     <main className="grid min-h-dvh place-items-center bg-background text-foreground">
       <div className="flex flex-col items-center gap-3 text-sm font-bold text-muted-foreground">
         <WaveMark size={42} />
-        <span className="inline-flex items-center gap-2"><Loader2 size={15} className="animate-spin" /> 正在恢复登录…</span>
+        {children ?? <span className="inline-flex items-center gap-2"><Loader2 size={15} className="animate-spin" /> 正在恢复登录…</span>}
       </div>
     </main>
   )
 }
 
+// A cleanup waits for every document using this device, including token-only tabs.
+function DeviceWorkspace({ device, children }: { device: string; children: ReactNode }) {
+  const [ready, setReady] = useState(() => !navigator.locks)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    const name = cacheLock(device)
+    const lifetime = new AbortController()
+    const leave = () => window.location.replace('/')
+    const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(name) : null
+    if (channel) channel.onmessage = leave
+    else window.addEventListener('storage', (event) => {
+      if (event.key === name && event.newValue) leave()
+    }, { signal: lifetime.signal })
+    if (navigator.locks) {
+      void navigator.locks.request(name, { mode: 'shared', signal: lifetime.signal }, () => {
+        if (lifetime.signal.aborted) return
+        setReady(true)
+        return new Promise<void>((resolve) => lifetime.signal.addEventListener('abort', () => resolve(), { once: true }))
+      }).catch(() => { if (!lifetime.signal.aborted) setFailed(true) })
+    }
+    return () => { lifetime.abort(); channel?.close() }
+  }, [device])
+  if (failed) return <Booting><p role="alert">无法打开本机消息存储。</p>
+    <Button onClick={() => window.location.reload()}>重试</Button></Booting>
+  return ready ? children : <Booting><p role="status">正在打开本机消息…</p></Booting>
+}
+
 export default function App() {
+  const [target, setTarget] = useState(pendingCleanup)
+  const [clearError, setClearError] = useState(false)
+  useEffect(() => {
+    if (!target) return
+    let cancelled = false
+    async function clean(owner: CacheOwner) {
+      try {
+        // Another tab may have rotated the account's tokens while logout was in flight.
+        const saved = loadSavedAuth()
+        if (saved?.device === owner.device && saved.account === owner.account) clearSavedAuth(saved)
+        const name = cacheLock(owner.device)
+        if (typeof BroadcastChannel !== 'undefined') {
+          const channel = new BroadcastChannel(name)
+          channel.postMessage('close')
+          channel.close()
+        } else {
+          localStorage.setItem(name, 'close')
+          localStorage.removeItem(name)
+        }
+        if (navigator.locks) await navigator.locks.request(name, () => clearCachedChats(owner))
+        else await clearCachedChats(owner)
+        sessionStorage.removeItem(CLEAR_DEVICE_KEY)
+        if (!cancelled) setTarget(null)
+      } catch {
+        if (!cancelled) setClearError(true)
+      }
+    }
+    queueMicrotask(() => { if (!cancelled) void clean(target) })
+    return () => { cancelled = true }
+  }, [target])
+  if (target) return <Booting>{clearError ? <>
+    <p role="alert">本机数据清理未完成，请检查浏览器存储权限后重试。</p>
+    <Button onClick={() => window.location.reload()}>重试清理</Button>
+  </> : <p role="status">正在清除此账号的本机数据…</p>}</Booting>
+  if (location.pathname === githubCallback) return <GithubReturn />
+  return <AccountWorkspace />
+}
+
+function AccountWorkspace() {
   const [session, setSession] = useState<Session | null>(null)
+  const currentSession = useRef<Session | null>(null)
   const [issue, setIssue] = useState('')
   const [booting, setBooting] = useState(() => loadSavedAuth() !== null)
 
-  const endSession = useCallback((reason = '', clear = true) => {
-    if (clear) clearSavedAuth()
-    setIssue(reason)
-    setSession(null)
+  const activate = useCallback((next: Session | null) => {
+    currentSession.current = next
+    setSession(next)
   }, [])
+  const endSession = useCallback((client: LimClient, reason = '') => {
+    const current = currentSession.current
+    if (current?.client !== client) return
+    if (current.auth) clearSavedAuth(current.auth)
+    setIssue(reason)
+    activate(null)
+  }, [activate])
 
   const makeSession = useCallback((auth: AuthResult): Session => {
     let currentAuth = auth
@@ -686,44 +790,44 @@ export default function App() {
       try {
         const next = await rotateAuth(currentAuth, signal)
         currentAuth = next
-        setSession((current) => {
-          if (!current || current.kind !== 'account' || current.auth?.account !== next.account ||
-              current.auth?.device !== next.device) {
-            return current
-          }
-          current.client.setAccessToken(next.access_token)
-          return { ...current, auth: next,
-            identity: current.identity.generation === next.generation ? current.identity : identityFromAuth(next) }
-        })
+        const current = currentSession.current
+        if (current?.client === client) {
+          activate({
+            ...current, auth: next,
+            identity: current.identity.generation === next.generation ? current.identity : identityFromAuth(next),
+          })
+        }
         return next.access_token
       } catch (error) {
-        if (sessionEnded(error)) endSession(explain(error))
+        if (sessionEnded(error)) endSession(client, explain(error))
         throw error
       }
     }
+    const client = new LimClient(auth.access_token, refreshAccess)
     return {
-      client: new LimClient(auth.access_token, refreshAccess),
+      client,
       identity: identityFromAuth(auth),
       auth,
       kind: 'account',
     }
-  }, [endSession])
+  }, [activate, endSession])
 
   const enterAccount = useCallback((auth: AuthResult) => {
     saveAuth(auth)
     setIssue('')
-    setSession(makeSession(auth))
-  }, [makeSession])
+    activate(makeSession(auth))
+  }, [activate, makeSession])
 
   const enterDevice = useCallback((token: string, identity: Identity) => {
     setIssue('')
-    setSession({ client: new LimClient(token), identity, auth: null, kind: 'device' })
-  }, [])
+    activate({ client: new LimClient(token), identity, auth: null, kind: 'device' })
+  }, [activate])
 
   useEffect(() => {
     const stored = loadSavedAuth()
     if (!stored) return
     const saved: AuthResult = stored
+    rememberAccountDevice(saved)
     const controller = new AbortController()
     async function restore() {
       let auth: AuthResult = saved
@@ -741,7 +845,7 @@ export default function App() {
         }
       }
       if (!controller.signal.aborted) {
-        setSession(makeSession(auth))
+        activate(makeSession(auth))
         setBooting(false)
       }
     }
@@ -749,21 +853,37 @@ export default function App() {
       if (!controller.signal.aborted) void restore()
     })
     return () => controller.abort()
-  }, [makeSession])
+  }, [activate, makeSession])
+
+  useEffect(() => {
+    function accountChanged(event: StorageEvent) {
+      const current = currentSession.current
+      if ((event.key !== AUTH_STORAGE_KEY && event.key !== null) || !current?.auth) return
+      const saved = loadSavedAuth()
+      if (!saved) window.location.replace('/')
+      else if (saved.account !== current.auth.account || saved.device !== current.auth.device) {
+        endSession(current.client, '此浏览器已切换账号。请重新登录。')
+      }
+    }
+    window.addEventListener('storage', accountChanged)
+    return () => window.removeEventListener('storage', accountChanged)
+  }, [endSession])
 
   const onLogout = useCallback(async () => {
     if (!session) return
+    let reason = ''
     if (session.kind === 'account') {
       try {
         await session.client.logout(new AbortController().signal)
       } catch (error) {
-        if (!sessionEnded(error)) setIssue(explain(error))
+        if (!sessionEnded(error)) reason = '已退出本机登录。服务端未确认退出，可在其他设备的「账号与设备」撤销此设备。'
       }
     }
-    endSession('', true)
+    endSession(session.client, reason)
   }, [session, endSession])
 
-  const disconnect = useCallback((reason = '') => endSession(reason, true), [endSession])
+  const client = session?.client
+  const disconnect = useCallback((reason = '') => { if (client) endSession(client, reason) }, [client, endSession])
 
   if (booting) return <Booting />
   if (!session) {
@@ -771,10 +891,11 @@ export default function App() {
   }
 
   return (
-    <ChatProvider key={`${session.identity.generation}/${session.identity.device}`}
-      client={session.client} identity={session.identity}
-      disconnect={disconnect} onLogout={onLogout}>
-      <Shell />
-    </ChatProvider>
+    <DeviceWorkspace key={session.identity.device} device={session.identity.device}>
+      <ChatProvider key={session.identity.generation} client={session.client} identity={session.identity}
+        disconnect={disconnect} onLogout={onLogout}>
+        <Shell />
+      </ChatProvider>
+    </DeviceWorkspace>
   )
 }

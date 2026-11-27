@@ -280,9 +280,9 @@ export class CallController {
         break
       case 'call.reject':
         if (session.phase === 'outgoing') {
-          // A server policy rejection never rings. For a ringing call, the declining device saves the record.
-          const persist = frame.reason === 'busy' || !session.info.ringing
-          this.#end(session, frame.reason === 'busy' ? 'failed' : 'declined', persist,
+          // Only the ringing peer can confirm that someone actually declined the call.
+          const declined = frame.reason === 'declined' && session.info.ringing
+          this.#end(session, declined ? 'declined' : 'failed', !declined,
             frame.reason === 'busy' ? '对方正在通话。' : undefined)
         } else if (session.info.direction === 'incoming' && !session.accepted) {
           this.reset()

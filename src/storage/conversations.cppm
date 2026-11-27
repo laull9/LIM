@@ -195,6 +195,9 @@ Result<ConversationSummary> SqlStore::summary_for(const Session& session, Id con
     summary.id = conversation;
     summary.after = std::max(room->retained_after, room->joined_after);
     summary.last_seq = room->last_seq;
+    auto read = db_->query("SELECT seq FROM lim_read_position WHERE account = $1 AND conversation = $2",
+                           {blob(session.account), blob(conversation)});
+    summary.read_seq = read->next() ? std::max(summary.after, read->integer(0)) : summary.after;
     summary.kind = room->kind;
     summary.title = text(*rows, 0);
     summary.profile = text(*rows, 1);
@@ -240,8 +243,8 @@ Result<ConversationPage> SqlStore::list_conversations(const Session& session,
                        (MAX(scoped.account_scoped) = 1 AND MAX(scoped.device_scoped) = 1)
                 ORDER BY c.id LIMIT $5
             )
-            SELECT p.*, a.id, a.username, a.display_name
-            FROM room_page p
+            SELECT p.*, a.id, a.username, a.display_name, COALESCE(r.seq, 0)
+            FROM room_page p LEFT JOIN lim_read_position r ON r.account = $1 AND r.conversation = p.id
             LEFT JOIN lim_account_member m ON m.conversation = p.id AND p.account_scoped = 1
             LEFT JOIN lim_account a ON a.id = m.account AND a.username IS NOT NULL
             ORDER BY p.id, a.username
@@ -268,7 +271,8 @@ Result<ConversationPage> SqlStore::list_conversations(const Session& session,
                                         text(*rows, 7),
                                         optional_id(rows->bytes(8)),
                                         rows->integer(9),
-                                        rows->integer(10) != 0});
+                                        rows->integer(10) != 0,
+                                        std::max({rows->integer(1), rows->integer(2), rows->integer(14)})});
             }
             if (const auto account = optional_id(rows->bytes(11))) {
                 page.conversations.back().members.push_back(
@@ -276,6 +280,34 @@ Result<ConversationPage> SqlStore::list_conversations(const Session& session,
             }
         }
         return page;
+    });
+}
+
+Result<ReadReceipt> SqlStore::mark_read(const Session& session, Id conversation, Sequence through) {
+    return transact(TransactionMode::Write, [&]() -> Result<ReadReceipt> {
+        const auto room = authorized_room(session, conversation);
+        if (!room) {
+            return std::unexpected(room.error());
+        }
+        if (through < 0 || through > room->last_seq) {
+            return fail(Error::InvalidArgument);
+        }
+        const auto floor = std::max(room->retained_after, room->joined_after);
+        if (through > floor) {
+            auto changed = db_->query(R"SQL(
+                INSERT INTO lim_read_position(account, conversation, seq) VALUES ($1, $2, $3)
+                ON CONFLICT (account, conversation) DO UPDATE SET seq = excluded.seq
+                WHERE lim_read_position.seq < excluded.seq RETURNING seq
+            )SQL",
+                                      {blob(session.account), blob(conversation), through});
+            if (changed->next()) {
+                return ReadReceipt{through, true};
+            }
+        }
+        auto current =
+            db_->query("SELECT seq FROM lim_read_position WHERE account = $1 AND conversation = $2",
+                       {blob(session.account), blob(conversation)});
+        return ReadReceipt{current->next() ? std::max(floor, current->integer(0)) : floor, false};
     });
 }
 

@@ -38,6 +38,11 @@ type DraftAttachment =
 
 type ModalKind = 'none' | 'code' | 'location' | 'poll'
 
+function previewUrls(attachment: DraftAttachment | null) {
+  if (attachment?.kind === 'images') return attachment.files.map((entry) => entry.previewUrl)
+  return attachment?.kind === 'video' ? [attachment.previewUrl] : []
+}
+
 function readDraft(key: string) {
   if (!key) return ''
   try {
@@ -96,6 +101,7 @@ export function Composer() {
   const [emojiTab, setEmojiTab] = useState(EMOJI_TABS[0])
   const [mentionOpen, setMentionOpen] = useState(false)
   const [attachment, setAttachment] = useState<DraftAttachment | null>(null)
+  const staged = useRef<DraftAttachment | null>(null)
   const [uploadProgress, setUploadProgress] = useState<number | null>(null)
   const [dragging, setDragging] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -152,20 +158,17 @@ export function Composer() {
     if (replyTo) area.current?.focus()
   }, [replyTo])
 
-  function cleanupAttachment(current: DraftAttachment | null) {
-    if (!current) return
-    if (current.kind === 'images') {
-      current.files.forEach((entry) => URL.revokeObjectURL(entry.previewUrl))
-    } else if (current.kind === 'video') {
-      URL.revokeObjectURL(current.previewUrl)
-    }
-  }
+  useEffect(() => () => {
+    for (const url of previewUrls(staged.current)) URL.revokeObjectURL(url)
+  }, [])
 
   function replaceAttachment(next: DraftAttachment | null) {
-    setAttachment((prev) => {
-      cleanupAttachment(prev)
-      return next
-    })
+    const retained = previewUrls(next)
+    for (const url of previewUrls(staged.current)) {
+      if (!retained.includes(url)) URL.revokeObjectURL(url)
+    }
+    staged.current = next
+    setAttachment(next)
   }
 
   function currentReplyRef(): ReplyRef | undefined {
@@ -195,8 +198,12 @@ export function Composer() {
     setIssue('')
     const first = list[0]
     const isImages = preferred === 'image' || (!preferred && list.every((file) => file.type.startsWith('image/')))
+    if (list.length > (isImages ? 4 : 1)) {
+      setIssue(isImages ? '一次最多发送 4 张照片，请分批选择。' : '视频和文件请逐个选择发送。')
+      return
+    }
     if (isImages) {
-      const picked = list.slice(0, 4).map((file) => ({ file, previewUrl: URL.createObjectURL(file) }))
+      const picked = list.map((file) => ({ file, previewUrl: URL.createObjectURL(file) }))
       replaceAttachment({ kind: 'images', files: picked })
       return
     }
@@ -519,9 +526,9 @@ export function Composer() {
                       className="absolute right-0.5 top-0.5 grid size-5 place-items-center rounded-full bg-black/65 text-white"
                       onClick={() => {
                         const rest = attachment.files.filter((_, i) => i !== idx)
-                        URL.revokeObjectURL(entry.previewUrl)
-                        setAttachment(rest.length > 0 ? { kind: 'images', files: rest } : null)
+                        replaceAttachment(rest.length > 0 ? { kind: 'images', files: rest } : null)
                       }}
+                      disabled={busy}
                       aria-label="移除图片"
                     >
                       <X size={11} />
@@ -536,7 +543,7 @@ export function Composer() {
                   <div className="truncate text-xs font-bold">{attachment.file.name}</div>
                   <div className="text-[11px] text-muted-foreground">视频 · {formatBytes(attachment.file.size)}</div>
                 </div>
-                <button type="button" onClick={() => replaceAttachment(null)} aria-label="移除视频"
+                <button type="button" disabled={busy} onClick={() => replaceAttachment(null)} aria-label="移除视频"
                   className="grid size-6 place-items-center rounded-md hover:bg-accent">
                   <X size={14} />
                 </button>
@@ -548,7 +555,7 @@ export function Composer() {
                   <div className="truncate text-xs font-bold">{attachment.file.name}</div>
                   <div className="text-[11px] text-muted-foreground">文件 · {formatBytes(attachment.file.size)}</div>
                 </div>
-                <button type="button" onClick={() => replaceAttachment(null)} aria-label="移除文件"
+                <button type="button" disabled={busy} onClick={() => replaceAttachment(null)} aria-label="移除文件"
                   className="grid size-6 place-items-center rounded-md hover:bg-accent">
                   <X size={14} />
                 </button>

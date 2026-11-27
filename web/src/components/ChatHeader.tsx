@@ -1,4 +1,5 @@
 import { ArrowLeft, Bell, Bookmark, Info, RefreshCw, RotateCcw, Search, Users, X } from 'lucide-react'
+import { useRef } from 'react'
 import { CallButton } from './CallOverlay'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
@@ -12,16 +13,19 @@ const LABEL = { online: '已连接', offline: '离线缓存', loading: '同步�
 export function ChatHeader() {
   const {
     active, identity, status, realtime, closeRoom, refresh, infoOpen, setInfoOpen, retry,
-    chatSearchOpen, setChatSearchOpen, chatSearch, setChatSearch, projected, remarks,
+    chatSearchOpen, setChatSearchOpen, chatSearch, setChatSearch, visibleMessages, remarks,
   } = useChat()
+  const searchButton = useRef<HTMLButtonElement>(null)
   if (!active) return null
   const id = active.conversation_id
   const title = roomTitle(active, identity.account, remarks)
   const bg = roomColor(id, active.kind)
 
-  const matchCount = chatSearch.trim()
-    ? projected.messages.filter((m) => !m.recalled && m.text.toLowerCase().includes(chatSearch.trim().toLowerCase())).length
-    : 0
+  function closeSearch() {
+    setChatSearch('')
+    setChatSearchOpen(false)
+    searchButton.current?.focus()
+  }
 
   return (
     <header className="shrink-0 border-b border-border bg-card">
@@ -49,11 +53,6 @@ export function ChatHeader() {
                 系统
               </span>
             )}
-            {active.kind === 'self' && (
-              <span className="rounded-full bg-tide/15 px-2 py-0.5 text-[10px] font-extrabold text-tide">
-                随手记
-              </span>
-            )}
           </div>
           <div className="mt-0.5 truncate text-xs font-semibold text-muted-foreground">
             {PROFILE_LABEL[active.profile]} · {roomSubtitle(active, identity.account)}
@@ -77,8 +76,8 @@ export function ChatHeader() {
           <CallButton conversation={active} />
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon"
-                onClick={() => { setChatSearchOpen(!chatSearchOpen); if (chatSearchOpen) setChatSearch('') }}
+              <Button ref={searchButton} variant="ghost" size="icon"
+                onClick={() => { if (chatSearchOpen) closeSearch(); else setChatSearchOpen(true) }}
                 aria-label="在会话中搜索" aria-pressed={chatSearchOpen}
                 className={chatSearchOpen ? 'bg-accent text-accent-foreground' : 'text-muted-foreground hover:text-foreground'}>
                 <Search className="size-[18px]" />
@@ -126,16 +125,18 @@ export function ChatHeader() {
           <Input
             autoFocus
             value={chatSearch}
+            aria-label="搜索本会话已加载的消息"
             onChange={(event) => setChatSearch(event.target.value)}
+            onKeyDown={(event) => { if (event.key === 'Escape' && !event.nativeEvent.isComposing) closeSearch() }}
             placeholder="在当前会话已加载消息中搜索…"
             className="h-8 border-transparent bg-card text-xs"
           />
           {chatSearch.trim() && (
-            <span className="shrink-0 text-[11px] font-bold text-muted-foreground">
-              {matchCount} 条匹配
+            <span role="status" className="shrink-0 text-[11px] font-bold text-muted-foreground">
+              {visibleMessages.length} 条匹配
             </span>
           )}
-          <Button variant="ghost" size="icon-xs" onClick={() => { setChatSearch(''); setChatSearchOpen(false) }} aria-label="关闭搜索">
+          <Button variant="ghost" size="icon-xs" onClick={closeSearch} aria-label="关闭搜索">
             <X />
           </Button>
         </div>

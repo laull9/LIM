@@ -7,7 +7,7 @@ export function roomName(id: string) {
 
 export function roomTitle(room: Conversation, ownAccount: string, remarks?: ReadonlyMap<string, string>) {
   if (room.kind === 'system') return room.title || '系统消息'
-  if (room.kind === 'self') return room.title || '与自己对话'
+  if (room.kind === 'self') return '我的笔记'
   if (room.kind === 'direct') {
     const other = room.members?.find((member) => member.account !== ownAccount)
     if (other) return contactName(other, remarks)

@@ -119,7 +119,7 @@ Result<StoredAccount> SqlStore::insert_account(Id id, std::string_view username,
                                                std::string_view password_hash, Sequence now) {
     auto inserted = db_->query(R"SQL(
         INSERT INTO lim_account(id, username, display_name, password_hash, created_at)
-        VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING id
+        VALUES ($1, $2, $3, NULLIF($4, ''), $5) ON CONFLICT DO NOTHING RETURNING id
     )SQL",
                                {blob(id), username, display_name, password_hash, now});
     if (!inserted->next()) {
@@ -140,12 +140,17 @@ Result<AuthContext> SqlStore::register_account_with_login(
     Id account, std::string_view username, std::string_view display_name,
     std::string_view password_hash, Id login, Id device, std::string_view device_name,
     Id credential, SecretDigest access_digest, SecretDigest refresh_digest, Sequence now,
-    Sequence access_expires, Sequence refresh_expires) {
+    Sequence access_expires, Sequence refresh_expires, std::string_view email) {
     return transact(TransactionMode::Write, [&]() -> Result<AuthContext> {
         if (const auto inserted =
                 insert_account(account, username, display_name, password_hash, now);
             !inserted) {
             return std::unexpected(inserted.error());
+        }
+        if (!email.empty()) {
+            if (auto added = replace_login_email(account, email); !added) {
+                return std::unexpected(added.error());
+            }
         }
         return insert_login(login, account, device, device_name, credential, access_digest,
                             refresh_digest, now, access_expires, refresh_expires);
@@ -154,11 +159,14 @@ Result<AuthContext> SqlStore::register_account_with_login(
 
 Result<StoredAccount> SqlStore::account_by_username(std::string_view username) {
     return transact(TransactionMode::Read, [&]() -> Result<StoredAccount> {
+        const auto email = username.contains('@') ? normalized_email(username) : std::nullopt;
+        const auto identifier = email ? std::string_view(*email) : username;
         auto rows = db_->query(R"SQL(
             SELECT id, username, display_name, password_hash FROM lim_account
-            WHERE username = $1 AND password_hash IS NOT NULL
+            WHERE (username = $1 OR id = (SELECT account FROM lim_login_email WHERE email = $1))
+              AND password_hash IS NOT NULL
         )SQL",
-                               {username});
+                               {identifier});
         if (!rows->next()) {
             return fail(Error::Unauthenticated);
         }
@@ -330,9 +338,11 @@ SqlStore::search_accounts(const Session& session, std::string_view prefix, Seque
             SELECT id, username, display_name FROM lim_account
             WHERE username IS NOT NULL
               AND (username LIKE $1 ESCAPE '\' OR LOWER(display_name) LIKE $2 ESCAPE '\')
-            ORDER BY username LIMIT $3
+            ORDER BY CASE WHEN username = $4 THEN 0
+                          WHEN username LIKE $1 ESCAPE '\' THEN 1 ELSE 2 END,
+                     username LIMIT $3
         )SQL",
-                               {view(user_pattern), view(name_pattern), limit});
+                               {view(user_pattern), view(name_pattern), limit, prefix});
         std::vector<AccountProfile> accounts;
         while (rows->next()) {
             accounts.push_back({decode_id(rows->bytes(0)), text(*rows, 1), text(*rows, 2)});

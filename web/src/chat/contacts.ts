@@ -14,6 +14,29 @@ const initial = {
   contactsReady: false,
 }
 
+export function useAccountSearch(client: LimClient, generation: string, query: string) {
+  const [attempt, setAttempt] = useState(0)
+  const [found, setFound] = useState<{ query: string; attempt: number; users: Account[]; issue?: string } | null>(null)
+  const normalized = query.trim().replace(/^@/, '')
+  useEffect(() => {
+    if (!normalized) return
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      void client.searchAccounts(generation, normalized, controller.signal)
+        .then(({ users }) => {
+          if (!controller.signal.aborted) setFound({ query: normalized, attempt, users })
+        })
+        .catch((error: unknown) => {
+          if (!controller.signal.aborted) setFound({ query: normalized, attempt, users: [], issue: explain(error) })
+        })
+    }, 220)
+    return () => { window.clearTimeout(timer); controller.abort() }
+  }, [client, generation, normalized, attempt])
+
+  const result = found?.query === normalized && found.attempt === attempt ? found : null
+  return { normalized, result, retrySearch: () => setAttempt((value) => value + 1) }
+}
+
 function upsert<T>(list: T[], entry: T, matches: (item: T) => boolean) {
   return list.some(matches) ? list.map((item) => matches(item) ? entry : item) : [...list, entry]
 }

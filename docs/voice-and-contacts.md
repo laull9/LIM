@@ -111,7 +111,7 @@
 }
 ```
 
-`outcome` 取值：`completed`（已通话）、`missed`（未接听）、`declined`（已拒接）、`canceled`（已取消）、`failed`（连接失败）。
+`outcome` 取值为 `completed`（已通话）、`missed`（未接听）、`declined`（已拒接）、`canceled`（已取消）和 `failed`（未能接通）。对端振铃后手动拒接，由被叫保存「已拒接」。呼叫在振铃前被服务端结束时，由主叫保存「未能接通」，对方的隐私设置保持私密。
 
 ### 2.5 前端 UI 对齐
 

@@ -13,8 +13,9 @@ import { WaveLine } from './WaveDecor'
 import { useChat } from '../chat/chat-context'
 import { accountLabel, avatarInitials, contactName, PROFILE_LABEL, roomColor, roomTitle } from '../chat/naming'
 import { explain } from '../chat/protocol'
-import type { Account, AccountPrefs, ContactEntry, Conversation } from '../chat/protocol'
+import type { AccountPrefs, ContactEntry, Conversation } from '../chat/protocol'
 import { roomKey } from '../chat/storage'
+import { useAccountSearch } from '../chat/contacts'
 import { useTheme } from '../theme'
 
 type Filter = 'all' | 'direct' | 'group'
@@ -50,9 +51,18 @@ function defaultPreview(room: Conversation) {
   return '开始这段对话…'
 }
 
+function ChatActions() {
+  const { setWorkspace } = useChat()
+  return <nav className="mt-3 flex flex-wrap gap-1" aria-label="发起联系">
+    <Button size="sm" variant="secondary" onClick={() => setWorkspace('add-friend')}><UserPlus />加好友</Button>
+    <Button size="sm" variant="secondary" onClick={() => setWorkspace('group')}><Users />创建群聊</Button>
+    <Button size="sm" variant="ghost" onClick={() => setWorkspace('new')}><MessageSquarePlus />私聊</Button>
+  </nav>
+}
+
 function ChatsView() {
   const {
-    rooms, roomsError, ready, active, search, setSearch, refresh, status, identity, setWorkspace,
+    rooms, roomsError, ready, active, search, setSearch, refresh, status, identity, setWorkspace, needsEnrollment,
     previews, unread, openRoom, realtime, remarks,
   } = useChat()
   const [filter, setFilter] = useState<Filter>('all')
@@ -61,19 +71,19 @@ function ChatsView() {
   const ordered = useMemo(() => {
     const query = search.trim().toLowerCase()
     const filtered = rooms.filter((room) => {
-      if (filter === 'direct' && room.kind !== 'direct' && room.kind !== 'self') return false
+      if (filter === 'direct' && room.kind !== 'direct') return false
       if (filter === 'group' && room.kind !== 'group') return false
       if (!query) return true
       const title = roomTitle(room, identity.account, remarks).toLowerCase()
-      const preview = (previews[room.conversation_id] ?? '').toLowerCase()
+      const preview = (previews[room.conversation_id]?.summary ?? '').toLowerCase()
       return title.includes(query) || preview.includes(query) || room.conversation_id.toLowerCase().includes(query)
     })
     const rank = (kind?: Conversation['kind']) => (kind === 'system' ? 0 : kind === 'self' ? 1 : 2)
-    return [...filtered].sort((a, b) => {
+    return filtered.sort((a, b) => {
       const diff = rank(a.kind) - rank(b.kind)
       if (diff !== 0) return diff
-      const seqDiff = BigInt(b.last_seq) - BigInt(a.last_seq)
-      if (seqDiff !== 0n) return seqDiff > 0n ? 1 : -1
+      const activity = (previews[b.conversation_id]?.updatedAt ?? 0) - (previews[a.conversation_id]?.updatedAt ?? 0)
+      if (activity !== 0) return activity
       return roomTitle(a, identity.account, remarks).localeCompare(roomTitle(b, identity.account, remarks))
     })
   }, [rooms, filter, search, identity.account, previews, remarks])
@@ -93,10 +103,10 @@ function ChatsView() {
 
   const subtitle = roomsError
     ? '目录同步失败 · 显示缓存'
-    : status.state === 'offline'
-      ? '潮汐暂退 · 正在重连…'
+    : !ready ? '正在同步会话…' : status.state === 'offline'
+      ? '连接已中断 · 正在重连…'
       : rooms.length > 0
-        ? (realtime ? '潮汐已同步 · 实时推送' : '潮汐已同步 · 定时对账')
+        ? (realtime ? '已同步 · 实时推送' : '已同步 · 定时更新')
         : '暂无会话'
 
   return (
@@ -112,32 +122,29 @@ function ChatsView() {
           <div className="flex items-center gap-1">
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button size="icon-sm" variant="default" onClick={() => setWorkspace('new')} aria-label="发起聊天">
-                  <MessageSquarePlus />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>发起聊天 / 建群</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
                 <Button size="icon-sm" variant="secondary" onClick={refresh} aria-label="刷新会话目录">
                   <RefreshCw />
                 </Button>
               </TooltipTrigger>
               <TooltipContent>刷新目录</TooltipContent>
             </Tooltip>
+            <Button size="sm" variant="ghost" onClick={() => setWorkspace('history')}><Search />查记录</Button>
           </div>
         </div>
 
-        <div className="relative mt-4">
+        <ChatActions />
+        {needsEnrollment && <Button variant="link" size="sm" className="mt-1 h-auto p-0 text-xs"
+          onClick={() => setWorkspace('enroll')}>授权本机接收加密消息</Button>}
+        <div className="relative mt-3">
           <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
           <Input
             ref={field}
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="搜索会话、消息…"
-            aria-label="搜索会话或人名"
+            placeholder="搜索会话名称或最近消息…"
+            aria-label="搜索会话名称或最近消息"
+            aria-keyshortcuts="Meta+K Control+K"
             className="border-transparent bg-muted pl-9 pr-12 focus-visible:bg-card"
           />
           {search ? (
@@ -149,8 +156,8 @@ function ChatsView() {
               <X size={14} />
             </button>
           ) : (
-            <kbd className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-bold text-muted-foreground">
-              ⌘K
+            <kbd aria-hidden="true" className="absolute right-2.5 top-1/2 hidden -translate-y-1/2 rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-bold text-muted-foreground md:block">
+              {/Macintosh|iPad|iPhone/.test(navigator.userAgent) ? '⌘K' : 'Ctrl+K'}
             </kbd>
           )}
         </div>
@@ -185,7 +192,7 @@ function ChatsView() {
           <div className={styles.empty}>
             <WaveLine className="mb-3 w-16 text-tide" />
             <p className="text-sm font-semibold">这里风平浪静</p>
-            <p className="mt-1 text-xs leading-relaxed">点右上角按钮发起私聊或群组。</p>
+            <p className="mt-1 text-xs leading-relaxed">可以发起私聊，也可以邀请朋友创建群聊。</p>
           </div>
         ) : ordered.length === 0 ? (
           <p className={styles.notice}>没有匹配的会话。</p>
@@ -194,7 +201,7 @@ function ChatsView() {
             {ordered.map((room, index) => {
               const selected = active?.conversation_id === room.conversation_id
               const draft = readDraft(`lim.draft.${roomKey(identity, room.conversation_id)}`).trim()
-              const preview = previews[room.conversation_id] || defaultPreview(room)
+              const preview = previews[room.conversation_id]?.summary || defaultPreview(room)
               return (
                 <div key={room.conversation_id}>
                   {index === 0 && pinnedCount > 0 && <div className={styles.sectionLabel}>置顶空间</div>}
@@ -218,11 +225,6 @@ function ChatsView() {
                             官方
                           </span>
                         )}
-                        {room.kind === 'self' && (
-                          <span className="shrink-0 rounded-full bg-tide/15 px-1.5 py-0.5 text-[10px] font-extrabold text-tide">
-                            笔记
-                          </span>
-                        )}
                       </div>
                       <div className={styles.preview} title={draft || preview}>
                         {draft ? (
@@ -235,8 +237,8 @@ function ChatsView() {
                     </div>
                     <div className={styles.meta}>
                       <span className={styles.time}>{PROFILE_LABEL[room.profile]}</span>
-                      {unread.includes(room.conversation_id) && (
-                        <span className="ml-auto mt-1 block size-2 rounded-full bg-tide" role="img" aria-label="有新消息" />
+                      {(unread[room.conversation_id] ?? 0) > 0 && (
+                        <span className="ml-auto mt-1 rounded-full bg-tide px-1.5 text-xs font-bold text-white" aria-label={`${unread[room.conversation_id]} 条未读消息`}>{unread[room.conversation_id] > 99 ? '99+' : unread[room.conversation_id]}</span>
                       )}
                     </div>
                   </NavLink>
@@ -251,7 +253,7 @@ function ChatsView() {
 }
 
 const CONTACT_SHORTCUTS = [
-  { kind: 'requests', label: '新的朋友', Icon: UserPlus },
+  { kind: 'requests', label: '好友申请', Icon: UserPlus },
   { kind: 'groups', label: '我的群聊', Icon: Users },
   { kind: 'blocks', label: '黑名单', Icon: Ban },
 ] as const
@@ -259,11 +261,10 @@ const CONTACT_SHORTCUTS = [
 function ContactsView() {
   const {
     client, identity, contacts, contactsError, contactsReady, contactSelection, selectContact,
-    incomingRequests, outgoingRequests, blockedAccounts, refreshContacts, setWorkspace,
+    incomingRequests, outgoingRequests, blockedAccounts, refreshContacts,
   } = useChat()
   const [query, setQuery] = useState('')
-  const [found, setFound] = useState<{ query: string; users: Account[]; issue?: string } | null>(null)
-  const normalized = query.trim().replace(/^@/, '')
+  const { normalized, result, retrySearch } = useAccountSearch(client, identity.generation, query)
   const needle = normalized.toLocaleLowerCase()
 
   const groups = useMemo(() => {
@@ -281,26 +282,10 @@ function ContactsView() {
     return [...grouped].sort(([a], [b]) => a.localeCompare(b, 'zh-CN'))
   }, [contacts, needle])
 
-  const result = found?.query === normalized ? found : null
   const remote = result?.users.filter((user) => user.account !== identity.account
     && !contacts.some((entry) => entry.account === user.account)
     && !blockedAccounts.some((entry) => entry.account === user.account)) ?? []
   const incomingCount = incomingRequests.filter((entry) => entry.status === 'pending').length
-
-  useEffect(() => {
-    if (!normalized) return
-    const controller = new AbortController()
-    const timer = window.setTimeout(() => {
-      void client.searchAccounts(identity.generation, normalized, controller.signal)
-        .then(({ users }) => {
-          if (!controller.signal.aborted) setFound({ query: normalized, users })
-        })
-        .catch((error: unknown) => {
-          if (!controller.signal.aborted) setFound({ query: normalized, users: [], issue: explain(error) })
-        })
-    }, 220)
-    return () => { window.clearTimeout(timer); controller.abort() }
-  }, [client, identity.generation, normalized])
 
   function accountRow(user: ContactEntry, kind: 'contact' | 'request') {
     const name = contactName(user)
@@ -334,9 +319,9 @@ function ContactsView() {
               {contactsReady ? `${contacts.length} 位联系人` : '正在同步通讯录…'}
             </p>
           </div>
-          <Button size="icon-sm" onClick={() => setWorkspace('new')} title="创建群聊" aria-label="创建群聊"><Users /></Button>
         </div>
-        <div className="relative mt-4">
+        <ChatActions />
+        <div className="relative mt-3">
           <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
           <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)}
             placeholder="搜索联系人或查找用户" aria-label="搜索备注、昵称或用户名"
@@ -378,7 +363,8 @@ function ContactsView() {
         {normalized && <section className="mt-2">
           <h2 className={`${styles.sectionLabel} mx-3`}>查找新朋友</h2>
           {!result ? <p role="status" className="px-5 py-2 text-xs text-muted-foreground">正在搜索…</p>
-            : result.issue ? <p role="alert" className="px-5 py-2 text-xs text-destructive">{result.issue}</p>
+            : result.issue ? <div role="alert" className="px-5 py-2 text-xs text-destructive">{result.issue}
+              <Button variant="link" size="sm" onClick={retrySearch}>重试搜索</Button></div>
               : remote.length ? remote.map((user) => accountRow(user, 'request'))
                 : <p className="px-5 py-2 text-xs text-muted-foreground">没有更多匹配用户。</p>}
         </section>}

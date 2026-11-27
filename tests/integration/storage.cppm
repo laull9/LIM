@@ -256,6 +256,11 @@ void host_optimizations(lim::Store& store) {
     check(store.create_account(id(1040), "x%\\y", "other", "hash"));
     const auto literal_search = store.search_accounts(alice, "x%\\", 20);
     check(literal_search && literal_search->size() == 1 && literal_search->front().id == id(1040));
+    check(store.create_account(id(1041), "aaa", "friend of lin_liu", "hash"));
+    const auto exact_match = store.search_accounts(alice, "lin_liu", 1);
+    check(exact_match && exact_match->size() == 1 && exact_match->front().id == alice.account);
+    const auto prefix_match = store.search_accounts(alice, "lin_", 1);
+    check(prefix_match && prefix_match->size() == 1 && prefix_match->front().id == alice.account);
 
     const auto direct = id(1100);
     const std::array targets{bob.account};
@@ -704,7 +709,7 @@ void mls_contract(const lim::StorageOptions& options, lim::Store& store) {
 void verify_migration(const lim::StorageOptions& options) {
     auto store = open(options);
     const auto summary = store->conversation_summary(kAlice, kRoom);
-    check(summary && summary->after == 1 && summary->last_seq == 2 && summary->profile == "host" &&
+    check(summary && summary->after == 1 && summary->last_seq == 2 && summary->read_seq == 2 && summary->profile == "host" &&
           !summary->group_instance_id && summary->epoch == 0 && !summary->rekey_required);
     const auto page = store->read(kAlice, {kRoom, 1, {}});
     check(page && page->events.size() == 1 && page->events.front().seq == 2 &&

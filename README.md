@@ -1,6 +1,6 @@
 # LIM
 
-LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。当前已贯通账号注册/登录、令牌轮换、自动设备登记、完整通讯录（好友申请、备注/分组/星标、拉黑与隐私策略）、私聊/小群创建、默认 MLS 端到端加密聊天（基于 RFC 9420 `ts-mls@1.6.4` 与客户端 AES-256-GCM 加密附件）与宿主可读 (`host`) 模式、语音消息增强与 WebRTC 1v1 语音通话信令。存储使用 SQLite 文件或 PostgreSQL（Schema v5，支持 v1–v4 自动迁移），双库共享有序事件日志、幂等重试、补齐、恢复代次与保留期契约；`lim-server` 提供 JSON-RPC 2.0、二进制 HTTP、按会话唤醒长轮询、鉴权 WebSocket (`lim.v1`) 与按需 Range 媒体传输。
+LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。当前已贯通用户名或邮箱密码登录、可选 GitHub 登录、令牌轮换、自动设备登记、完整通讯录（好友申请、备注/分组/星标、拉黑与隐私策略）、私聊/小群创建、默认 MLS 端到端加密聊天（基于 RFC 9420 `ts-mls@1.6.4` 与客户端 AES-256-GCM 加密附件）与宿主可读 (`host`) 模式、语音消息增强与 WebRTC 1v1 语音通话信令。存储使用 SQLite 文件或 PostgreSQL（Schema v6，支持 v1–v5 自动迁移），双库共享有序事件日志、幂等重试、补齐、恢复代次与保留期契约；`lim-server` 提供 JSON-RPC 2.0、二进制 HTTP、按会话唤醒长轮询、鉴权 WebSocket (`lim.v1`) 与按需 Range 媒体传输。
 
 | xmake 目标 | 模块 | 职责 |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。�
 
 ## 构建与测试
 
-需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。
+需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。构建独立服务还需要 libcurl 7.85+ 开发包。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。
 
 ```sh
 git submodule update --init inc/ltool
@@ -32,6 +32,18 @@ xmake f -m release --toolchain=clang -o build/xmake
 xmake test --output-on-failure
 ```
 
+ASan 和 UBSan 使用独立的 xmake 配置目录和构建目录。这样 Clang 只会读取这套编译选项生成的模块接口。以下命令在子 shell 中运行，结束后回到原配置。
+
+```sh
+(
+  set -e
+  export XMAKE_CONFIGDIR="$PWD/build/xmake/asan-config"
+  xmake f -m debug --toolchain=clang -o build/xmake/asan --policies=build.sanitizer.address,build.sanitizer.undefined
+  xmake
+  xmake test --output-on-failure
+)
+```
+
 ## 开发任务（xmake 插件）
 
 `scripts/xmake/plugins/` 提供一组项目级 xmake 插件，把常用手工命令收敛成 `xmake dev*`。`xmake --help` 的 Plugins 段会列出它们，`xmake <任务> --help` 查看选项。
@@ -41,7 +53,7 @@ xmake test --output-on-failure
 | `xmake dev` | 一键完整开发环境：构建 `lim-server`、临时 SQLite、注册 `alice` / `bob` 演示账号、启动 Vite。 |
 | `xmake dev-server` | 只启动后端，使用 `build/dev/` 下的持久开发数据库，默认监听 7400。 |
 | `xmake dev-web` | 只启动 Vite，默认把 `/rpc`、`/v1/` 代理到 `127.0.0.1:7400`。 |
-| `xmake dev-check` | 一键校验：`xmake test` 全套 + `pnpm lint` + `pnpm build`。 |
+| `xmake dev-check` | 运行两种数据库的 C++ 测试，以及 Web 的 lint、单元测试和生产构建。加 `--web-only` 可单独检查前端。 |
 | `xmake dev-config` | 生成或查看开发配置、本地操作员令牌（`--show`），不启动服务。 |
 | `xmake dev-clean` | 清理 `build/dev/` 下的数据库、配置与令牌（`--dry-run` 仅预览）。 |
 

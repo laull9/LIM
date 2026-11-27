@@ -264,6 +264,20 @@ class NotificationHub {
         deliver(accounts_, account, {NoticeKind::Catalog});
     }
 
+    void read_progress(Id account, Id source_device) {
+        const std::lock_guard lock(mutex_);
+        const auto others = accounts_.find(account);
+        if (others == accounts_.end()) {
+            return;
+        }
+        for (const auto watch : others->second) {
+            const auto& observer = observers_.at(watch);
+            if (observer.session && observer.session->device != source_device) {
+                observer.callback({NoticeKind::Catalog});
+            }
+        }
+    }
+
     void catalog(const ConversationSummary& summary) {
         for (const auto& member : summary.members) {
             catalog(member.id);

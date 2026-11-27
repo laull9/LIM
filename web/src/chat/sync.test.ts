@@ -25,7 +25,7 @@ describe('sync transport', () => {
   it('prefers binary for an inactive room and updates its preview', async () => {
     const client = new LimClient('a'.repeat(64))
     const header = {
-      v: 1, type: 'event.message', profile: 'host', content_type: 'text/plain',
+      v: 1, type: 'event.message', profile: 'host', content_type: 'text/plain', created_at: 100,
       recovery_generation: identity.generation, conversation_id: id, conversation_seq: '1',
       account_id: identity.account, device_id: identity.device, client_message_id: crypto.randomUUID(),
     }
@@ -39,7 +39,7 @@ describe('sync transport', () => {
     } }))
     await synchronizeOnce(link(client), new AbortController().signal, '1')
     expect(fetch).toHaveBeenCalledTimes(1)
-    expect(await readRoomPreviews(`${identity.generation}/${identity.device}`)).toEqual({ [id]: '二进制' })
+    expect(await readRoomPreviews(`${identity.generation}/${identity.device}`)).toEqual({ [id]: { summary: '二进制', updatedAt: 100_000 } })
     expect((await readTimeline(room)).cursor?.after).toBe('1')
   })
 

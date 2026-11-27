@@ -17,7 +17,7 @@ import :database;
 
 namespace lim::storage_detail {
 
-inline constexpr Sequence kSchemaVersion = 5;
+inline constexpr Sequence kSchemaVersion = 6;
 inline constexpr Sequence kText = 0;
 inline constexpr Sequence kJson = 1;
 inline constexpr Sequence kBinary = 2;
@@ -99,6 +99,15 @@ class SqlStore final : public Store {
                                                      std::span<const Id> conversations) override;
     Result<ConversationSummary> conversation_summary(const Session& session,
                                                      Id conversation) override;
+    Result<LoginMethods> login_methods(const Session& session) override;
+    Result<void> set_login_email(const Session& session, std::string_view email) override;
+    Result<std::string> issue_login_ticket(const LoginProof& source, SecretDigest digest, Sequence now) override;
+    Result<AuthContext> login_with_ticket(SecretDigest digest, std::string_view issuer, Id new_account,
+                                              std::string_view username, const DeviceLogin& grant) override;
+    Result<void> link_github(const Session& session, SecretDigest digest, std::string_view issuer, Sequence now) override;
+    Result<void> unlink_github(const Session& session) override;
+    Result<ReadReceipt> mark_read(const Session& session, Id conversation,
+                                  Sequence through) override;
     Result<StoredAccount> create_account(Id id, std::string_view username,
                                          std::string_view display_name,
                                          std::string_view password_hash) override;
@@ -165,7 +174,7 @@ class SqlStore final : public Store {
         Id account, std::string_view username, std::string_view display_name,
         std::string_view password_hash, Id login, Id device, std::string_view device_name,
         Id credential, SecretDigest access_digest, SecretDigest refresh_digest, Sequence now,
-        Sequence access_expires, Sequence refresh_expires) override;
+        Sequence access_expires, Sequence refresh_expires, std::string_view email) override;
     Result<DefaultRooms> ensure_default_conversations(Id account, Id self_conversation,
                                                       Id system_conversation, Id system_event_key,
                                                       Id self_event_key,
@@ -256,6 +265,9 @@ class SqlStore final : public Store {
     Result<void> check_account_capacity(Id account);
     Result<void> validate_member_account(Id account);
     void ensure_system_actor(const DefaultRoomNames& names);
+    Result<void> replace_login_email(Id account, std::string_view email);
+    Result<LoginProof> consume_login_ticket(SecretDigest digest, std::string_view issuer, Sequence now);
+    Result<void> attach_github(Id account, const LoginProof& proof);
     Result<StoredAccount> insert_account(Id id, std::string_view username,
                                          std::string_view display_name,
                                          std::string_view password_hash, Sequence now);

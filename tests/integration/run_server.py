@@ -2,8 +2,9 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
+from github_provider import challenge, github_provider
 import hmac
 import http.client
 import json
@@ -65,6 +66,7 @@ def running_server(test, config, env, *, with_pid=False):
                 stderr_text = output.read()
                 assert "Bad file descriptor" not in stderr_text, stderr_text
                 assert "read http header error" not in stderr_text, stderr_text
+                assert "async_write error:" not in stderr_text, stderr_text
             except BaseException:
                 output.seek(0)
                 print(output.read(), flush=True)
@@ -350,7 +352,7 @@ def verify_accounts(client, port):
     self_room = rooms_by_kind["self"]["conversation_id"]
     system_room = rooms_by_kind["system"]["conversation_id"]
     assert rooms_by_kind["system"]["last_seq"] == "1", rooms_by_kind["system"]
-    assert rooms_by_kind["self"]["last_seq"] == "1", rooms_by_kind["self"]
+    assert rooms_by_kind["self"]["last_seq"] == "0", rooms_by_kind["self"]
     error(client.rpc(call("message.send", {
         "generation": GENERATION, "conversation_id": system_room,
         "client_message_id": uid(1099), "content_type": "text/plain", "text": "forbidden",
@@ -359,7 +361,7 @@ def verify_accounts(client, port):
         "generation": GENERATION, "conversation_id": self_room,
         "client_message_id": uid(1098), "content_type": "text/plain", "text": "写给自己",
     }, "alice_account")
-    assert self_sent == {"seq": "2", "replayed": False}, self_sent
+    assert self_sent == {"seq": "1", "replayed": False}, self_sent
     self_again = success(client, "conversation.start", {
         "generation": GENERATION, "account_ids": [alice["account"]],
     }, "alice_account")
@@ -378,7 +380,8 @@ def verify_accounts(client, port):
                                call("session.info")])
     error(rejected, -32600)
     assert rejected["id"] == "no-batch"
-    collision = {"username": "atomic_fixture", "display_name": "Atomic Fixture",
+    search_name = "海" * 14 + "%_\\"
+    collision = {"username": "atomic_fixture", "display_name": search_name,
                  "device_name": "Fixture", "password": password}
     error(client.rpc(call("account.register", {**collision, "device_id": device_a})), -32001)
     created = success(client, "account.register", {**collision, "device_id": uid(1006)})
@@ -398,6 +401,9 @@ def verify_accounts(client, port):
     found = success(client, "account.search", {"generation": GENERATION, "query": "bo"},
                     "alice_account")
     assert [item["username"] for item in found["users"]] == ["bob"], found
+    literal = success(client, "account.search", {"generation": GENERATION, "query": search_name},
+                      "alice_account")
+    assert [item["username"] for item in literal["users"]] == ["atomic_fixture"], literal
 
     first = success(client, "conversation.start", {
         "generation": GENERATION, "account_ids": [bob["account"]],
@@ -894,6 +900,25 @@ def verify_media_budget(client, room, headers):
     status, error_body = client.request("GET", download, headers=headers)
     assert status == 503 and json.loads(error_body)["code"] == "overloaded"
     assert client.last_headers["Retry-After"] == "1"
+    # Close a real download while part of its response is still queued for the peer.
+    length = 8 * 1024 * 1024
+    range_headers = {**headers, "Range": f"bytes=0-{length - 1}"}
+    with closing(http.client.HTTPConnection("127.0.0.1", client.connection.port, timeout=5)) as canceled:
+        canceled.connect()
+        canceled.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        canceled.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        canceled.request("GET", download, headers=range_headers)
+        with canceled.getresponse() as partial:
+            assert partial.status == 206 and partial.read(1) == b"m"
+    # Two such responses exceed the shared buffer budget. A new reader must regain it.
+    deadline = time.monotonic() + 4
+    with closing(Client(client.connection.port)) as reader:
+        while True:
+            status, body = reader.request("GET", download, headers=range_headers)
+            if status != 503 or time.monotonic() >= deadline:
+                break
+            time.sleep(int(reader.last_headers["Retry-After"]))
+    assert status == 206 and len(body) == length, (status, len(body))
     status, body = client.request("GET", download, headers={**headers, "Range": "bytes=-6"})
     assert status == 206 and body == b"mmmmmm"
     assert client.request("GET", "/health/ready")[0] == 200
@@ -1506,6 +1531,7 @@ def run_server(test, directory, backend, env=None, conninfo=None, *, execute_sql
     with running_server(test, config, env) as port:
         client = Client(port)
         try:
+            assert client.rpc(call("auth.providers", {}))["result"] == {"email": True}
             assert client.request("GET", "/health/live")[0] == 200
             assert client.request("GET", "/health/ready")[0] == 200
             assert client.request("GET", "/rpc")[0] == 405
@@ -1536,7 +1562,7 @@ def run_server(test, directory, backend, env=None, conninfo=None, *, execute_sql
             listing = client.rpc(call("conversation.list", {"generation": GENERATION}), "bob")
             assert listing["result"] == {
                 "conversations": [{"conversation_id": ROOM, "after": "0",
-                                   "last_seq": "0", "profile": "host"}], "next_after": None,
+                                   "last_seq": "0", "read_seq": "0", "profile": "host"}], "next_after": None,
             }
             assert client.rpc(message, "alice")["result"] == {"seq": "1", "replayed": False}
             assert client.rpc(message, "alice")["result"] == {"seq": "1", "replayed": True}
@@ -1602,8 +1628,86 @@ def run_server(test, directory, backend, env=None, conninfo=None, *, execute_sql
         if socket_pending:
             socket_pending.close()
 
+    verify_login_methods(test, config, env)
     verify_limits(test, config, env, alice_token)
     print("HTTP RPC, WS, binary events, wait, durable replay and restart verified", flush=True)
+
+
+def verify_login_methods(executable, config, env):
+    public = "http://127.0.0.1:8789"
+    verifier = "p" * 64
+    with github_provider(public + "/auth/github/callback") as (origin, issue):
+        options = json.loads(config.read_text())
+        options["github"] = {"origin": origin, "public_origin": public, "client_id": "lim-test"}
+        auth_config = config.with_name("logins.json")
+        auth_config.write_text(json.dumps(options))
+        with running_server(executable, auth_config, {**env, "LIM_GITHUB_CLIENT_SECRET": "fixture-secret"}) as port:
+            client = Client(port)
+            def rpc(method, params, actor=None):
+                return client.rpc(call(method, params), actor)
+
+            def proof(subject, handle="alias_owner"):
+                body = {"code": issue(subject, handle, challenge(verifier)), "verifier": verifier}
+                status, data = client.request("POST", "/v1/auth/github/exchange", json.dumps(body),
+                                              {"Content-Type": "application/json"})
+                assert status == 200, (status, data)
+                return json.loads(data)
+
+            try:
+                public_settings = rpc("auth.providers", {})["result"]
+                assert public_settings == {"email": True, "github": {"client_id": "lim-test",
+                    "authorize_url": origin + "/login/oauth/authorize", "redirect_uri": public + "/auth/github/callback"}}
+                device = {"device_id": uid(7600), "device_name": "browser"}
+                creds = {"username": "alias_owner", "display_name": "Owner", "password": "test-password",
+                         "email": "Owner+Lim@Example.Test", **device}
+                owner = rpc("account.register", creds)["result"]
+                client.tokens["owner"] = owner["access_token"]
+                error(rpc("account.register", {**creds, "username": "email_busy", "device_id": uid(7601)}), -32009, "email_taken")
+                error(rpc("account.login", {**creds, "username": "owner+lim@example.test", "password": "wrong-password"}), -32001)
+                access = rpc("account.password.prove", {"username": "OWNER+LIM@example.test", "password": creds["password"]})["result"]
+                assert access["username"] == owner["username"]
+                args = {"ticket": access["ticket"], **device}
+                assert rpc("account.ticket.login", args)["result"]["device"] == owner["device"]
+                error(rpc("account.ticket.login", args), -32001, "login_ticket_expired")
+                generation = {"generation": GENERATION}
+                assert rpc("account.logins", generation, "owner")["result"]["email"] == "owner+lim@example.test"
+                error(rpc("account.logins", generation, "alice"), -32004)
+                assert rpc("account.email.set", {**generation, "email": "new@example.test"}, "owner")["result"]["email"] == "new@example.test"
+                error(rpc("account.login", {**creds, "username": "owner+lim@example.test"}), -32001)
+                assert rpc("account.login", {**creds, "username": "NEW@example.test"})["result"]["account"] == owner["account"]
+                denied = {"code": issue(7001, "alias_owner", challenge("a" * 64)), "verifier": verifier}
+                rejected, _ = client.request("POST", "/v1/auth/github/exchange", json.dumps(denied),
+                                             {"Content-Type": "application/json"})
+                assert rejected == 401
+                fresh = proof(7001)
+                assert fresh["username"] == ""
+                args = {"ticket": fresh["ticket"], "username": "alias_owner", **device, "device_id": uid(7602)}
+                error(rpc("account.ticket.login", args), -32009, "username_taken")
+                other = rpc("account.ticket.login", {**args, "username": "tide_github"})["result"]
+                assert other["account"] != owner["account"]
+                client.tokens["oauth"] = other["access_token"]
+                error(rpc("account.github.unlink", generation, "oauth"), -32602)
+                again = proof(7001, "renamed-handle")
+                assert again["username"] == "tide_github"
+                assert rpc("account.ticket.login", {**device, "device_id": other["device"], "ticket": again["ticket"]})["result"]["account"] == other["account"]
+                error(rpc("account.github.link", {**generation, "ticket": proof(7001)["ticket"]}, "owner"), -32009, "identity_in_use")
+                assert rpc("account.github.link", {**generation, "ticket": proof(7002)["ticket"]}, "owner")["result"]["github_handle"] == "alias_owner"
+                assert proof(7002)["username"] == "alias_owner"
+                assert rpc("account.github.unlink", generation, "owner")["result"]["github_handle"] == ""
+                assert proof(7002)["username"] == ""
+                room = next(r for r in rpc("conversation.list", generation, "owner")["result"]["conversations"] if r["kind"] == "system")
+                cursor = {**generation, "conversation_id": room["conversation_id"]}
+                assert rpc("conversation.read", {**cursor, "through": room["last_seq"]}, "owner")["result"]["read_seq"] == room["last_seq"]
+                assert rpc("conversation.read", {**cursor, "through": "0"}, "owner")["result"]["read_seq"] == room["last_seq"]
+                error(rpc("conversation.read", {**cursor, "through": str(int(room["last_seq"]) + 1)}, "owner"), -32602)
+                error(rpc("conversation.read", {**cursor, "through": "0"}, "oauth"), -32004)
+                second = rpc("account.login", {**creds, "device_id": uid(7603)})["result"]
+                client.tokens["other_device"] = second["access_token"]
+                same = next(r for r in rpc("conversation.list", generation, "other_device")["result"]["conversations"] if r["kind"] == "system")
+                assert same["read_seq"] == room["last_seq"]
+            finally:
+                client.close()
+    print("email and GitHub identity, one-use tickets, binding and cross-device read cursor verified", flush=True)
 
 
 def verify_limits(executable, config, env, other_token):

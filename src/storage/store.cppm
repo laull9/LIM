@@ -120,7 +120,10 @@ std::expected<void, StorageOpenError> initialize(Database& db, Id generation) {
             apply_schema(db, kSchemaV4Additions);
             apply_schema(db, postgres ? kProfileTriggerPostgres : kProfileTriggerSqlite);
         }
-        apply_schema(db, kMigrationV5);
+        if (version < 5) {
+            apply_schema(db, kMigrationV5);
+        }
+        apply_schema(db, kMigrationV6);
         if (!postgres && db.query("PRAGMA foreign_key_check", {})->next()) {
             throw DatabaseError{};
         }
@@ -198,6 +201,7 @@ std::expected<void, StorageOpenError> apply_recovery(Database& db,
         WHERE device IN (SELECT id FROM lim_device WHERE revoked = 1)
           AND conversation IN (SELECT id FROM lim_conversation WHERE profile = 'host')
     )SQL");
+    db.exec("DELETE FROM lim_login_ticket");
     db.exec("UPDATE lim_auth_session SET revoked = 1");
     db.exec("UPDATE lim_metadata SET generation = $1 WHERE singleton = 1",
             {Bytes(recovery.new_generation.bytes)});

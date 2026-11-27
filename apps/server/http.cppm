@@ -23,6 +23,8 @@ module;
 #include <pkgs/cinatra/asio/thread_pool.hpp>
 
 export module lim.server.http;
+import lim.server.auth;
+import lim.server.github;
 import lim.server.binary;
 import lim.server.budget;
 import lim.server.config;
@@ -269,7 +271,8 @@ class RequestGuard {
 class Routes {
   public:
     Routes(const Config& config, Store& store)
-        : config_(config), store_(store), rate_(config.rate_limit) {}
+        : config_(config), store_(store), rate_(config.rate_limit),
+          github_worker_(config.github ? std::make_unique<asio::thread_pool>(2) : nullptr) {}
 
     void stop_and_wait() {
         requests_.stop();
@@ -320,6 +323,66 @@ class Routes {
     LWeb::Task<> media_chunk(LWeb::Request& request, LWeb::Response& response);
     LWeb::Task<> media_complete(LWeb::Request& request, LWeb::Response& response);
     LWeb::Task<> media_download(LWeb::Request& request, LWeb::Response& response);
+
+    LWeb::Task<> github_exchange(LWeb::Request& request, LWeb::Response& response) {
+        const RequestGuard active(requests_);
+        if (!active || !github_worker_) {
+            respond(response, active ? Status::not_found : Status::service_unavailable);
+            co_return;
+        }
+        const auto counts = count_headers(request);
+        if (counts.transfer_encoding || counts.length > 1) {
+            co_await reject_framing(request, response);
+            co_return;
+        }
+        if (!media_type_is(request.get_header_value("Content-Type"), "application/json") ||
+            request.get_body().size() > 1024) {
+            respond_wire(response, config_, wire_error({Error::InvalidArgument, {}}));
+            co_return;
+        }
+        const auto doc = parse_json(request.get_body());
+        if (!doc) {
+            respond_wire(response, config_, wire_error({Error::InvalidArgument, {}}));
+            co_return;
+        }
+        if (!rate_.take(RateClass::Auth)) {
+            respond_wire(response, config_, wire_rate_limited());
+            co_return;
+        }
+        if (!github_slots_.try_acquire()) {
+            respond_wire(response, config_, overloaded());
+            co_return;
+        }
+        const Slot slot{github_slots_};
+        try {
+            auto exchange = co_await coro_io::post(
+                [this, &doc] { return exchange_github_code(*config_.github, *doc); },
+                github_worker_->get_executor());
+            const auto& proof = exchange.value();
+            if (!proof) {
+                respond_wire(response, config_, wire_error(proof.error()));
+                co_return;
+            }
+            co_await serve_wire(request, response, [this, &proof]() -> WireReply {
+                const auto ticket = random_token();
+                const auto digest = ticket ? secret_digest(*ticket) : std::nullopt;
+                if (!digest) {
+                    return wire_error({Error::TemporarilyUnavailable, {}});
+                }
+                const auto username = store_.issue_login_ticket(*proof, *digest, current_time());
+                if (!username) {
+                    return wire_error(username.error());
+                }
+                auto reply = Json::object();
+                reply["ticket"] = *ticket;
+                reply["username"] = *username;
+                reply["handle"] = proof->handle;
+                return {200, reply.dump()};
+            });
+        } catch (const std::exception&) {
+            respond(response, Status::service_unavailable);
+        }
+    }
 
     LWeb::Task<> rpc(LWeb::Request& request, LWeb::Response& response) {
         const RequestGuard active(requests_);
@@ -464,6 +527,8 @@ class Routes {
     std::counting_semaphore<8> ws_db_slots_{8};
     asio::thread_pool worker_{1};
     asio::thread_pool auth_worker_{2};
+    std::counting_semaphore<2> github_slots_{2};
+    std::unique_ptr<asio::thread_pool> github_worker_;
 };
 
 LWeb::Task<> Routes::websocket(LWeb::Request& request, LWeb::Response& response) {
@@ -958,6 +1023,11 @@ int serve(const Config& config, Store& store) {
     app.Native().set_http_handler<cinatra::GET>(
         "/v1/ws", [&routes](LWeb::Request& req, LWeb::Response& resp) -> LWeb::Task<> {
             co_await routes.websocket(req, resp);
+        });
+    app.Native().set_http_handler<cinatra::POST>(
+        "/v1/auth/github/exchange",
+        [&routes](LWeb::Request& req, LWeb::Response& resp) -> LWeb::Task<> {
+            co_await routes.github_exchange(req, resp);
         });
     const auto rest = [&](std::string path, MlsRoute route) {
         app.Any(std::move(path),

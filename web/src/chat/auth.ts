@@ -1,10 +1,9 @@
-import { authResult, LimError, refresh } from './protocol'
-import type { AuthResult, Identity } from './protocol'
+import { authResult, LimError, login, loginTicket, provePassword, refresh, register, uuid } from './protocol'
+import type { AuthResult, Identity, LoginProof } from './protocol'
 
 export const AUTH_STORAGE_KEY = 'lim.account.v1'
 const DEVICE_STORAGE_KEY = 'lim.device.v1'
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
-let memoryDevice = ''
+const accountDevices = new Map<string, string>()
 
 export function identityFromAuth(auth: AuthResult): Identity {
   return {
@@ -28,6 +27,7 @@ export function loadSavedAuth(): AuthResult | null {
 }
 
 export function saveAuth(value: AuthResult) {
+  rememberAccountDevice(value)
   try {
     localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(value))
   } catch {
@@ -45,20 +45,92 @@ export function clearSavedAuth(expected?: AuthResult) {
   }
 }
 
-export function stableDeviceId() {
-  if (memoryDevice) return memoryDevice
+function readDevice(key: string) {
   try {
-    const saved = localStorage.getItem(DEVICE_STORAGE_KEY)
-    if (saved && UUID.test(saved)) {
-      memoryDevice = saved
-      return saved
-    }
-    memoryDevice = crypto.randomUUID()
-    localStorage.setItem(DEVICE_STORAGE_KEY, memoryDevice)
+    const saved = localStorage.getItem(key)
+    if (saved && uuid.safeParse(saved).success) return saved
   } catch {
-    memoryDevice = crypto.randomUUID()
+    // The current tab can still reuse a device when persistent storage is disabled.
   }
-  return memoryDevice
+  return accountDevices.get(key)
+}
+
+export function rememberAccountDevice({ username, device }: Pick<AuthResult, 'username' | 'device'>) {
+  const key = `${DEVICE_STORAGE_KEY}.${username.toLowerCase()}`
+  accountDevices.set(key, device)
+  try {
+    localStorage.setItem(key, device)
+    if (localStorage.getItem(DEVICE_STORAGE_KEY) === device) localStorage.removeItem(DEVICE_STORAGE_KEY)
+  } catch {
+    // Keep the binding in memory for this tab.
+  }
+}
+
+export function validEmail(value: string) {
+  const parts = value.split('@')
+  if (parts.length !== 2 || value.length > 254) return false
+  const [local, domain] = parts
+  const labels = domain.split('.')
+  return local.length > 0 && local.length <= 64 && /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/i.test(local)
+    && !local.startsWith('.') && !local.endsWith('.') && !local.includes('..') && labels.length >= 2
+    && labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
+}
+
+export async function finishLoginTicket(proof: LoginProof, newUsername: string | undefined, signal: AbortSignal) {
+  const accountName = proof.username || newUsername
+  if (!accountName) throw new LimError('invalid_argument')
+  const key = `${DEVICE_STORAGE_KEY}.${accountName.toLowerCase()}`
+  async function finish() {
+    signal.throwIfAborted()
+    const known = proof.username && readDevice(key)
+    const legacy = proof.username && !known && readDevice(DEVICE_STORAGE_KEY)
+    if (legacy) {
+      try {
+        const result = await loginTicket(proof.ticket, legacy, browserDeviceName(), undefined, signal)
+        rememberAccountDevice(result)
+        return result
+      } catch (error) {
+        if (!(error instanceof LimError) || error.kind !== 'unauthenticated') throw error
+      }
+    }
+    const auth = await loginTicket(proof.ticket, known || crypto.randomUUID(), browserDeviceName(), newUsername, signal)
+    rememberAccountDevice(auth)
+    return auth
+  }
+  return navigator.locks ? navigator.locks.request(key, { signal }, finish) : finish()
+}
+
+export async function connectAccount(
+  username: string, password: string, displayName: string | undefined, signal: AbortSignal, email?: string,
+) {
+  if (displayName === undefined && username.includes('@')) {
+    return finishLoginTicket(await provePassword(username, password, signal), undefined, signal)
+  }
+  const key = `${DEVICE_STORAGE_KEY}.${username.toLowerCase()}`
+  const common = { username, password, device_name: browserDeviceName() }
+  async function connect() {
+    signal.throwIfAborted()
+    const known = readDevice(key)
+    // A signed-out v1 installation has a device UUID but no record of its owner.
+    const legacy = !known && displayName === undefined ? readDevice(DEVICE_STORAGE_KEY) : undefined
+    if (legacy) {
+      try {
+        const auth = await login({ ...common, device_id: legacy }, signal)
+        rememberAccountDevice(auth)
+        return auth
+      } catch (error) {
+        if (!(error instanceof LimError) || error.kind !== 'unauthenticated') throw error
+        signal.throwIfAborted()
+      }
+    }
+    const credentials = { ...common, device_id: known ?? crypto.randomUUID() }
+    const auth = displayName === undefined
+      ? await login(credentials, signal)
+      : await register({ ...credentials, display_name: displayName, email: email || undefined }, signal)
+    rememberAccountDevice(auth)
+    return auth
+  }
+  return navigator.locks ? navigator.locks.request(key, { signal }, connect) : connect()
 }
 
 export function browserDeviceName() {
@@ -79,10 +151,12 @@ export function browserDeviceName() {
 export async function rotateAuth(saved: AuthResult, signal: AbortSignal): Promise<AuthResult> {
   async function rotate() {
     signal.throwIfAborted()
-    const latest = loadSavedAuth() ?? saved
+    const stored = loadSavedAuth()
+    const latest = stored ?? saved
     if (latest.account !== saved.account || latest.device !== saved.device) throw new LimError('unauthenticated')
     if (latest.refresh_token !== saved.refresh_token) return latest
     const next = await refresh(saved.refresh_token, signal)
+    if (loadSavedAuth()?.refresh_token !== stored?.refresh_token) throw new LimError('unauthenticated')
     saveAuth(next)
     return next
   }

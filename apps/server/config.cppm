@@ -49,6 +49,13 @@ struct RtcConfig {
     Sequence turn_ttl_seconds = 600;
 };
 
+struct GithubConfig {
+    std::string origin;
+    std::string client_id;
+    std::string client_secret;
+    std::string redirect_uri;
+};
+
 struct Config {
     StorageOptions storage;
     Id generation;
@@ -58,6 +65,7 @@ struct Config {
     std::vector<std::string> allowed_origins;
     RateLimits rate_limit;
     RtcConfig rtc;
+    std::optional<GithubConfig> github;
 };
 
 struct Principal {
@@ -164,6 +172,27 @@ std::vector<std::string> rtc_urls(const Json& rtc, const char* key, std::string_
         result.push_back(std::move(url));
     }
     return result;
+}
+
+// Provider and callback origins come only from the operator. Plain HTTP is local development only.
+bool valid_oauth_origin(std::string_view origin) {
+    const bool tls = origin.starts_with("https://");
+    if (!tls && !origin.starts_with("http://")) {
+        return false;
+    }
+    auto host = origin.substr(tls ? 8 : 7);
+    if (const auto colon = host.find(':'); colon != host.npos) {
+        auto port = host.substr(colon + 1);
+        unsigned int parsed = 0;
+        auto [end, error] = std::from_chars(port.data(), port.data() + port.size(), parsed);
+        if (error != std::errc{} || end != port.data() + port.size() || !parsed || parsed > 65535) {
+            return false;
+        }
+        host = host.substr(0, colon);
+    }
+    return !host.empty() && host.find_first_not_of(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == host.npos &&
+        (tls || host == "127.0.0.1" || host == "localhost");
 }
 
 RtcConfig rtc_config(const Json& rtc) {
@@ -330,6 +359,20 @@ Config load_config(const std::filesystem::path& path) {
         load_limit("claims", config.rate_limit.claims);
     }
 
+    if (doc.contains("github")) {
+        const auto settings = doc["github"];
+        const auto origin =
+            settings.contains("origin") ? string_field(settings, "origin") : "https://github.com";
+        const auto public_origin = string_field(settings, "public_origin");
+        const auto client_id = string_field(settings, "client_id");
+        const auto* secret = std::getenv("LIM_GITHUB_CLIENT_SECRET");
+        if (!valid_oauth_origin(origin) || !valid_oauth_origin(public_origin) ||
+            client_id.empty() || client_id.size() > 128 || !secret || !*secret) {
+            throw std::runtime_error("invalid github settings or missing LIM_GITHUB_CLIENT_SECRET");
+        }
+        config.github =
+            GithubConfig{origin, client_id, secret, public_origin + "/auth/github/callback"};
+    }
     if (doc.contains("rtc")) {
         config.rtc = rtc_config(doc["rtc"]);
     }

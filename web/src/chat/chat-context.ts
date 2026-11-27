@@ -1,6 +1,6 @@
 import { createContext, useContext } from 'react'
 import type { Account, AccountPrefs, ContactEntry, ContactPatch, ContactRequest, Conversation, Identity, LimClient } from './protocol'
-import type { PendingMessage, SavedMessage, TrustedContact } from './storage'
+import type { PendingMessage, RoomPreviews, SavedMessage, TrustedContact } from './storage'
 import type { MediaEncryption } from './encrypted-media'
 import type { MlsClient } from './mls'
 import type { CallController } from './call'
@@ -8,7 +8,7 @@ import type { SyncStatus } from './sync'
 import type { ProjectedMessage, ProjectedTimeline, RichPayload } from './rich-message'
 
 export type Item = SavedMessage | PendingMessage
-export type Workspace = 'none' | 'new' | 'devices'
+export type Workspace = 'none' | 'new' | 'group' | 'add-friend' | 'history' | 'devices' | 'enroll'
 export type NavKey = 'chats' | 'contacts' | 'settings'
 export type ContactSelection =
   | { kind: 'requests' | 'groups' | 'blocks' }
@@ -32,13 +32,19 @@ export interface Chat {
   active: Conversation | null
   items: Item[]
   projected: ProjectedTimeline
-  previews: Record<string, string>
+  visibleMessages: ProjectedMessage[]
+  previews: RoomPreviews
   trust: TrustedContact[]
   mls: MlsClient
-  unread: string[]
+  unread: Record<string, number>
+  needsEnrollment: boolean
+  readSeq: string | undefined
+  locatedSeq: string | null
+  markSeen: (seq: string) => void
   sendIssue: string
   createChat: (accounts: string[], title?: string, profile?: Conversation['profile']) => Promise<void>
   rotateKeys: (addOwnDevices?: boolean) => Promise<void>
+  inviteDevice: (room: Conversation, device: string, signal: AbortSignal) => Promise<boolean>
   verifyContact: (account: string, fingerprint: string) => Promise<void>
   prepended: number
   position: { floor: string; before: string; after: string } | null
@@ -49,6 +55,7 @@ export interface Chat {
   issue: string
   verified: boolean
   timelineReady: boolean
+  timelineError: boolean
   nav: NavKey
   setNav: (value: NavKey) => void
   workspace: Workspace
@@ -92,9 +99,7 @@ export interface Chat {
   setAccountPrefs: (patch: Partial<AccountPrefs>) => Promise<void>
   removeContact: (accountId: string) => Promise<void>
   startDirectChat: (accountId: string) => Promise<void>
-  openSelfChat: () => Promise<void>
-  openSystemChat: () => void
-  openRoom: (id: string) => void
+  openRoom: (id: string, seq?: string) => void
   closeRoom: () => void
   loadOlderMessages: () => void
   send: (text: string) => Promise<void>

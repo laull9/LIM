@@ -38,17 +38,31 @@ target_end()
 
 
 if os.projectdir() == os.scriptdir() then
-    add_requires("pkgconfig::libcrypto >=3.0", {system = true})
+    add_requires("pkgconfig::libcrypto >=3.0", "pkgconfig::libcurl >=7.85", {system = true})
 
     target("lim-server")
         set_kind("binary")
         set_languages("cxx23")
         set_warnings("allextra", "pedantic")
         add_deps("lim_storage")
-        add_packages("pkgconfig::libcrypto")
+        add_packages("pkgconfig::libcrypto", "pkgconfig::libcurl")
         add_sysincludedirs("inc/ltool")
         add_defines("LTOOL_USE_NLOHMANN_JSON=0", "LTOOL_USE_JSONCPP=0", "LTOOL_USE_SIMDJSON=0")
         add_files("apps/server/*.cppm")
+        before_build(function (target)
+            -- xmake 3.1 tracks module imports but omits these textual transport headers.
+            if import("core.base.option").get("dry-run") then
+                return
+            end
+            local updated = math.max(os.mtime("apps/server/cinatra.hpp"),
+                os.mtime("inc/ltool/pkgs/cinatra/cinatra/coro_http_connection.hpp"))
+            for _, source in ipairs({"apps/server/http.cppm", "apps/server/websocket.cppm"}) do
+                local object = target:objectfile(source)
+                if os.isfile(object) and os.mtime(object) < updated then
+                    os.rm(object)
+                end
+            end
+        end)
         add_rules("lim.database_test")
         add_tests("sqlite", "postgresql", {runargs = {"--server"}})
     target_end()
