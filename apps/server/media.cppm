@@ -1,21 +1,25 @@
 module;
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
-#include <LJson.hpp>
-#include <LString.hpp>
 
 export module lim.server.media;
+import lim.server.encoding;
+import lim.server.json;
 import lim.server.auth;
 import lim.server.binary;
+import lim.server.budget;
 import lim.server.config;
 import lim.server.contract;
 import lim.storage;
@@ -30,6 +34,7 @@ struct MediaReply {
     std::string content_range;
     bool cacheable = false;
     bool accept_ranges = false;
+    std::vector<std::byte> bytes{};
 };
 
 [[nodiscard]] MediaReply upload_media_single(Store& store, const Config& config,
@@ -48,7 +53,7 @@ struct MediaReply {
                                                Id conversation, Id media_id, std::string_view body);
 [[nodiscard]] MediaReply download_media(Store& store, const Config& config, std::string_view token,
                                         Id generation, Id conversation, Id media_id,
-                                        std::string_view range_header);
+                                        std::string_view range_header, ByteBudget::Lease& buffer);
 
 } // namespace lim::server
 
@@ -60,9 +65,7 @@ MediaReply from_wire(WireReply reply) {
                       false};
 }
 
-MediaReply error_reply(Error code) {
-    return from_wire(wire_error(Failure{code, std::nullopt}));
-}
+MediaReply error_reply(Error code) { return from_wire(wire_error(Failure{code, std::nullopt})); }
 
 Result<Session> media_session(Store& store, const Config& config, std::string_view token,
                               Id generation) {
@@ -140,7 +143,7 @@ std::string sanitize_filename(std::string_view raw) {
             break;
         }
     }
-    if (!LString::valid_utf8(cleaned)) {
+    if (!valid_utf8(cleaned)) {
         return "attachment";
     }
     return cleaned;
@@ -148,16 +151,26 @@ std::string sanitize_filename(std::string_view raw) {
 
 Json meta_json(const MediaMeta& meta) {
     auto doc = Json::object();
-    doc["media_id"] = encode_id(meta.id);
-    doc["conversation_id"] = encode_id(meta.conversation);
-    doc["mime_type"] = meta.mime_type;
-    doc["filename"] = meta.filename;
-    doc["size"] = meta.size_bytes;
+    doc.set("media_id", encode_id(meta.id));
+    doc.set("conversation_id", encode_id(meta.conversation));
+    doc.set("mime_type", meta.mime_type);
+    doc.set("filename", meta.filename);
+    doc.set("size", meta.size_bytes);
     return doc;
 }
 
 bool is_inline_safe(std::string_view mime) {
-    return mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/");
+    using namespace std::string_view_literals;
+    constexpr std::array types{"image/png"sv,  "image/jpeg"sv, "image/gif"sv, "image/webp"sv,
+                               "image/avif"sv, "audio/mpeg"sv, "audio/ogg"sv, "audio/webm"sv,
+                               "audio/mp4"sv,  "audio/wav"sv,  "audio/aac"sv, "video/mp4"sv,
+                               "video/webm"sv, "video/ogg"sv};
+    auto base = mime.substr(0, mime.find(';'));
+    const auto end = base.find_last_not_of(" \t");
+    if (end == base.npos) {
+        return false;
+    }
+    return std::ranges::find(types, base.substr(0, end + 1)) != types.end();
 }
 
 struct ByteRange {
@@ -229,8 +242,8 @@ MediaReply upload_media_single(Store& store, const Config& config, std::string_v
     const auto mime = sanitize_mime(mime_type);
     const auto name = sanitize_filename(filename);
     const auto bytes = std::as_bytes(std::span(body.data(), body.size()));
-    const auto stored =
-        store.put_media_single(*session, conversation, *media_id, mime, name, bytes, current_time());
+    const auto stored = store.put_media_single(*session, conversation, *media_id, mime, name, bytes,
+                                               current_time());
     if (!stored) {
         return from_wire(wire_error(stored.error()));
     }
@@ -267,9 +280,9 @@ MediaReply init_media_upload(Store& store, const Config& config, std::string_vie
         return from_wire(wire_error(created.error()));
     }
     auto reply = Json::object();
-    reply["media_id"] = encode_id(*media_id);
-    reply["chunk_size"] = static_cast<Sequence>(kMediaChunkBytes);
-    reply["max_bytes"] = static_cast<Sequence>(kMediaMaxBytes);
+    reply.set("media_id", encode_id(*media_id));
+    reply.set("chunk_size", static_cast<Sequence>(kMediaChunkBytes));
+    reply.set("max_bytes", static_cast<Sequence>(kMediaMaxBytes));
     return MediaReply{200, reply.dump(), "application/json", {}, {}, false, false};
 }
 
@@ -286,22 +299,26 @@ MediaReply upload_media_chunk(Store& store, const Config& config, std::string_vi
         return from_wire(wire_error(stored.error()));
     }
     auto reply = Json::object();
-    reply["ok"] = true;
+    reply.set("ok", true);
     return MediaReply{200, reply.dump(), "application/json", {}, {}, false, false};
 }
 
 MediaReply complete_media_upload(Store& store, const Config& config, std::string_view token,
-                                 Id generation, Id conversation, Id media_id, std::string_view body) {
+                                 Id generation, Id conversation, Id media_id,
+                                 std::string_view body) {
     const auto session = media_session(store, config, token, generation);
     if (!session) {
         return from_wire(wire_error(session.error()));
     }
     const auto doc = parse_json(body);
-    if (!doc || !doc->is_object() || !doc->contains("chunks") || !(*doc)["chunks"].is_number()) {
+    if (!doc || !doc->is_object() || !doc->contains("chunks")) {
         return error_reply(Error::InvalidArgument);
     }
-    const auto chunks = (*doc)["chunks"].get_as<Sequence>();
-    const auto completed = store.complete_media_upload(*session, conversation, media_id, chunks);
+    const auto chunks = json_integer((*doc)["chunks"]);
+    if (!chunks || *chunks == 0) {
+        return error_reply(Error::InvalidArgument);
+    }
+    const auto completed = store.complete_media_upload(*session, conversation, media_id, *chunks);
     if (!completed) {
         return from_wire(wire_error(completed.error()));
     }
@@ -309,34 +326,49 @@ MediaReply complete_media_upload(Store& store, const Config& config, std::string
 }
 
 MediaReply download_media(Store& store, const Config& config, std::string_view token, Id generation,
-                          Id conversation, Id media_id, std::string_view range_header) {
+                          Id conversation, Id media_id, std::string_view range_header,
+                          ByteBudget::Lease& buffer) {
     const auto session = media_session(store, config, token, generation);
     if (!session) {
         return from_wire(wire_error(session.error()));
     }
-    const auto media = store.get_media(*session, conversation, media_id);
+    const auto media = store.get_media_meta(*session, conversation, media_id);
     if (!media) {
         return from_wire(wire_error(media.error()));
     }
-    const std::string disposition =
-        std::string(is_inline_safe(media->meta.mime_type) ? "inline" : "attachment");
-    const auto total = media->content.size();
+    const auto total = static_cast<std::size_t>(media->size_bytes);
+    std::size_t start = 0;
+    std::size_t length = total;
+    std::string content_range;
     if (!range_header.empty()) {
         const auto range = parse_range(range_header, total);
         if (!range) {
-            return MediaReply{416, {}, "application/json", {}, "bytes */" + std::to_string(total),
-                              false, true};
+            return MediaReply{
+                416, {}, "application/json", {}, "bytes */" + std::to_string(total), false, true};
         }
-        const auto length = range->end - range->start + 1;
-        std::string slice(reinterpret_cast<const char*>(media->content.data() + range->start),
-                          length);
-        const std::string content_range = "bytes " + std::to_string(range->start) + "-" +
-                                          std::to_string(range->end) + "/" + std::to_string(total);
-        return MediaReply{206, std::move(slice), media->meta.mime_type, disposition, content_range,
-                          true, true};
+        start = range->start;
+        length = range->end - start + 1;
+        content_range = "bytes " + std::to_string(start) + "-" + std::to_string(range->end) + "/" +
+                        std::to_string(total);
     }
-    std::string payload(reinterpret_cast<const char*>(media->content.data()), total);
-    return MediaReply{200, std::move(payload), media->meta.mime_type, disposition, {}, true, true};
+    if (!buffer.try_reserve(length)) {
+        return error_reply(Error::Overloaded);
+    }
+    auto bytes =
+        store.read_media_range(*session, conversation, media_id, static_cast<Sequence>(start),
+                               static_cast<Sequence>(length));
+    if (!bytes) {
+        return from_wire(wire_error(bytes.error()));
+    }
+    auto disposition = is_inline_safe(media->mime_type) ? "inline" : "attachment";
+    return MediaReply{range_header.empty() ? 200 : 206,
+                      {},
+                      media->mime_type,
+                      disposition,
+                      std::move(content_range),
+                      true,
+                      true,
+                      std::move(*bytes)};
 }
 
 } // namespace lim::server

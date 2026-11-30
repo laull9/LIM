@@ -7,27 +7,39 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <expected>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <semaphore>
+#include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
-#define CINATRA_LOG_INFO cinatra::NULL_LOGGER
-#define CINATRA_LOG_DEBUG cinatra::NULL_LOGGER
-#include <LWeb.hpp>
-#include <pkgs/cinatra/asio/signal_set.hpp>
+#include "cinatra.hpp"
+#include <asio/signal_set.hpp>
 
-#include <pkgs/cinatra/asio/thread_pool.hpp>
+#include <asio/thread_pool.hpp>
 
 export module lim.server.http;
+import lim.server.json;
+import lim.server.auth;
+import lim.server.github;
 import lim.server.binary;
+import lim.server.budget;
 import lim.server.config;
 import lim.server.contract;
+import lim.server.hub;
 import lim.server.media;
+import lim.server.mls;
+import lim.server.rate;
 import lim.server.rpc;
+import lim.server.rtc;
+import lim.server.websocket;
 import lim.storage;
 
 export namespace lim::server {
@@ -40,8 +52,11 @@ int serve(const Config& config, Store& store);
 namespace lim::server {
 namespace {
 
-using Status = LWeb::HttpStatus;
 using namespace std::chrono_literals;
+
+constexpr std::size_t kBinaryPageBuffer = 2 * (kPageBytes + kPageEvents * kHeaderBytes);
+
+WireReply overloaded() { return wire_error({Error::Overloaded, std::nullopt}); }
 
 bool same_ascii(std::string_view a, std::string_view b) {
     const auto lowercase = [](char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
@@ -65,7 +80,7 @@ bool media_type_is(std::string_view content_type, std::string_view expected) {
     return last != media_type.npos && same_ascii(media_type.substr(0, last + 1), expected);
 }
 
-void respond(LWeb::Response& response, Status status, std::string body = {},
+void respond(Response& response, Status status, std::string body = {},
              std::string_view type = "application/json") {
     response.add_header("Cache-Control", "no-store");
     if (status != Status::no_content) {
@@ -75,7 +90,7 @@ void respond(LWeb::Response& response, Status status, std::string body = {},
     response.set_content(std::move(body));
 }
 
-void respond_wire(LWeb::Response& response, const Config& config, WireReply reply) {
+void respond_wire(Response& response, const Config& config, WireReply reply) {
     if (reply.up_to) {
         response.add_header("LIM-Generation", encode_id(config.generation));
         response.add_header("LIM-Up-To", std::to_string(*reply.up_to));
@@ -83,13 +98,13 @@ void respond_wire(LWeb::Response& response, const Config& config, WireReply repl
     if (reply.status == 401) {
         response.add_header("WWW-Authenticate", "Bearer");
     }
-    if (reply.status == 503) {
+    if (reply.status == 503 || reply.status == 429) {
         response.add_header("Retry-After", "1");
     }
     respond(response, static_cast<Status>(reply.status), std::move(reply.body), reply.type);
 }
 
-void respond_media(LWeb::Response& response, MediaReply reply) {
+void respond_media(Response& response, MediaReply& reply) {
     response.add_header("X-Content-Type-Options", "nosniff");
     if (reply.cacheable) {
         response.add_header("Cache-Control", "private, max-age=3600");
@@ -108,14 +123,21 @@ void respond_media(LWeb::Response& response, MediaReply reply) {
     if (reply.status == 401) {
         response.add_header("WWW-Authenticate", "Bearer");
     }
-    if (reply.status == 503) {
+    if (reply.status == 503 || reply.status == 429) {
         response.add_header("Retry-After", "1");
     }
     if (reply.status != 204 && reply.status != 416) {
         response.add_header("Content-Type", reply.type);
     }
-    response.set_status(static_cast<Status>(reply.status));
-    response.set_content(std::move(reply.body));
+    const auto status = static_cast<Status>(reply.status);
+    if (reply.bytes.empty()) {
+        response.set_status(status);
+        response.set_content(std::move(reply.body));
+    } else {
+        response.set_status_and_content_view(
+            status, std::string_view(reinterpret_cast<const char*>(reply.bytes.data()),
+                                     reply.bytes.size()));
+    }
 }
 
 struct HeaderCounts {
@@ -125,7 +147,7 @@ struct HeaderCounts {
     bool transfer_encoding = false;
 };
 
-HeaderCounts count_headers(const LWeb::Request& request) {
+HeaderCounts count_headers(const Request& request) {
     HeaderCounts counts;
     for (const auto& header : request.get_headers()) {
         counts.length += same_ascii(header.name, "Content-Length");
@@ -136,12 +158,55 @@ HeaderCounts count_headers(const LWeb::Request& request) {
     return counts;
 }
 
-LWeb::Task<> reject_framing(LWeb::Request& request, LWeb::Response& response) {
+Task<> reject_framing(Request& request, Response& response) {
     response.set_status_and_content(Status::bad_request, "");
     response.set_keepalive(false);
     response.set_delay(true);
     co_await request.get_conn()->reply();
     request.get_conn()->close();
+}
+
+class RequestBody {
+  public:
+    explicit RequestBody(const Request& request)
+        : parser_(server_detail::HttpParser::find(request)) {}
+    RequestBody(const RequestBody&) = delete;
+    RequestBody& operator=(const RequestBody&) = delete;
+    ~RequestBody() {
+        if (parser_) {
+            parser_->release_body();
+        }
+    }
+
+    bool rejected() const { return parser_ && parser_->rejected(); }
+
+  private:
+    server_detail::HttpParser* parser_;
+};
+
+Task<> reject_body_budget(Request& request, Response& response,
+                                const Config& config) {
+    respond_wire(response, config, overloaded());
+    response.set_keepalive(false);
+    response.set_delay(true);
+    co_await request.get_conn()->reply();
+    request.get_conn()->close();
+}
+
+Task<> write_reply(Request& request, Response& response) {
+    const auto connection = request.get_conn()->weak_from_this();
+    asio::steady_timer deadline(request.get_conn()->get_executor()->get_asio_executor());
+    deadline.expires_after(5s);
+    deadline.async_wait([connection](const std::error_code& error) {
+        if (!error) {
+            if (const auto conn = connection.lock()) {
+                conn->close();
+            }
+        }
+    });
+    response.set_delay(true);
+    co_await request.get_conn()->reply();
+    deadline.cancel();
 }
 
 template <std::ptrdiff_t Limit> struct Slot {
@@ -169,9 +234,13 @@ class RequestLifetime {
 
     bool stopping() const { return stopping_.load(); }
 
-    void stop_and_wait() {
-        std::unique_lock lock(mutex_);
+    void stop() {
+        const std::lock_guard lock(mutex_);
         stopping_ = true;
+    }
+
+    void wait() {
+        std::unique_lock lock(mutex_);
         drained_.wait(lock, [this] { return active_ == 0; });
     }
 
@@ -204,11 +273,17 @@ class RequestGuard {
 
 class Routes {
   public:
-    Routes(const Config& config, Store& store) : config_(config), store_(store) {}
+    Routes(const Config& config, Store& store)
+        : config_(config), store_(store), rate_(config.rate_limit),
+          github_worker_(config.github ? std::make_unique<asio::thread_pool>(2) : nullptr) {}
 
-    void stop_and_wait() { requests_.stop_and_wait(); }
+    void stop_and_wait() {
+        requests_.stop();
+        hub_.stop();
+        requests_.wait();
+    }
 
-    LWeb::Task<> ready(LWeb::Request& request, LWeb::Response& response) {
+    Task<> ready(Request& request, Response& response) {
         const RequestGuard active(requests_);
         if (!active) {
             respond(response, Status::service_unavailable);
@@ -238,16 +313,81 @@ class Routes {
         }
     }
 
-    LWeb::Task<> binary_send(LWeb::Request& request, LWeb::Response& response);
-    LWeb::Task<> binary_read(LWeb::Request& request, LWeb::Response& response);
-    LWeb::Task<> wait(LWeb::Request& request, LWeb::Response& response);
-    LWeb::Task<> media_upload(LWeb::Request& request, LWeb::Response& response);
-    LWeb::Task<> media_init(LWeb::Request& request, LWeb::Response& response);
-    LWeb::Task<> media_chunk(LWeb::Request& request, LWeb::Response& response);
-    LWeb::Task<> media_complete(LWeb::Request& request, LWeb::Response& response);
-    LWeb::Task<> media_download(LWeb::Request& request, LWeb::Response& response);
+    Task<> websocket(Request& request, Response& response);
+    Task<> rtc_ice_servers(Request& request, Response& response);
+    void expire_calls() { hub_.expire_calls(); }
+    Task<> mls(Request& request, Response& response, MlsRoute route);
 
-    LWeb::Task<> rpc(LWeb::Request& request, LWeb::Response& response) {
+    Task<> binary_send(Request& request, Response& response);
+    Task<> binary_read(Request& request, Response& response);
+    Task<> wait(Request& request, Response& response);
+    Task<> media_upload(Request& request, Response& response);
+    Task<> media_init(Request& request, Response& response);
+    Task<> media_chunk(Request& request, Response& response);
+    Task<> media_complete(Request& request, Response& response);
+    Task<> media_download(Request& request, Response& response);
+
+    Task<> github_exchange(Request& request, Response& response) {
+        const RequestGuard active(requests_);
+        if (!active || !github_worker_) {
+            respond(response, active ? Status::not_found : Status::service_unavailable);
+            co_return;
+        }
+        const auto counts = count_headers(request);
+        if (counts.transfer_encoding || counts.length > 1) {
+            co_await reject_framing(request, response);
+            co_return;
+        }
+        if (!media_type_is(request.get_header_value("Content-Type"), "application/json") ||
+            request.get_body().size() > 1024) {
+            respond_wire(response, config_, wire_error({Error::InvalidArgument, {}}));
+            co_return;
+        }
+        const auto doc = parse_json(request.get_body());
+        if (!doc) {
+            respond_wire(response, config_, wire_error({Error::InvalidArgument, {}}));
+            co_return;
+        }
+        if (!rate_.take(RateClass::Auth)) {
+            respond_wire(response, config_, wire_rate_limited());
+            co_return;
+        }
+        if (!github_slots_.try_acquire()) {
+            respond_wire(response, config_, overloaded());
+            co_return;
+        }
+        const Slot slot{github_slots_};
+        try {
+            auto exchange = co_await coro_io::post(
+                [this, &doc] { return exchange_github_code(*config_.github, *doc); },
+                github_worker_->get_executor());
+            const auto& proof = exchange.value();
+            if (!proof) {
+                respond_wire(response, config_, wire_error(proof.error()));
+                co_return;
+            }
+            co_await serve_wire(request, response, [this, &proof]() -> WireReply {
+                const auto ticket = random_token();
+                const auto digest = ticket ? secret_digest(*ticket) : std::nullopt;
+                if (!digest) {
+                    return wire_error({Error::TemporarilyUnavailable, {}});
+                }
+                const auto username = store_.issue_login_ticket(*proof, *digest, current_time());
+                if (!username) {
+                    return wire_error(username.error());
+                }
+                auto reply = Json::object();
+                reply.set("ticket", *ticket);
+                reply.set("username", *username);
+                reply.set("handle", proof->handle);
+                return {200, reply.dump()};
+            });
+        } catch (const std::exception&) {
+            respond(response, Status::service_unavailable);
+        }
+    }
+
+    Task<> rpc(Request& request, Response& response) {
         const RequestGuard active(requests_);
         if (!active) {
             respond(response, Status::service_unavailable);
@@ -271,37 +411,77 @@ class Routes {
             respond(response, Status::bad_request);
             co_return;
         }
-        if (!slots_.try_acquire()) {
-            response.add_header("Retry-After", "1");
-            respond(response, Status::service_unavailable);
-            co_return;
-        }
-        const Slot slot{slots_};
-
         const auto token = bearer_token(request.get_header_value("Authorization"));
         const auto body = request.get_body();
+        if (body.size() > kRpcRequestBytes) {
+            respond(response, Status::request_entity_too_large);
+            co_return;
+        }
         try {
-            auto outcome = co_await coro_io::post(
-                [this, token, body] { return handle_rpc(store_, config_, token, body, revision_); },
-                worker_.get_executor());
-            auto& reply = outcome.value();
-            if (reply) {
-                respond(response, Status::ok, std::move(*reply));
-            } else {
-                respond(response, Status::no_content);
+            const auto doc = parse_json(body);
+            if (doc && rpc_rate_class(*doc) == RateClass::Auth && !rate_.take(RateClass::Auth)) {
+                response.add_header("Retry-After", "1");
+                respond(response, static_cast<Status>(429), rpc_rate_error(*doc));
+                co_return;
             }
+            auto password = doc ? password_request(*doc) : std::nullopt;
+            if (password) {
+                if (!auth_slots_.try_acquire()) {
+                    respond_wire(response, config_, overloaded());
+                    co_return;
+                }
+                const Slot admission{auth_slots_};
+                PasswordWork prepared{std::move(*password), {}, {}, false};
+                if (!prepared.request.registration) {
+                    auto lookup = co_await coro_io::post(
+                        [this, &prepared] {
+                            return store_.account_by_username(prepared.request.username);
+                        },
+                        worker_.get_executor());
+                    prepared.account = std::move(lookup.value());
+                }
+                auto computation = co_await coro_io::post(
+                    [&prepared] { run_password_work(prepared); }, auth_worker_.get_executor());
+                computation.value();
+                co_await reply_rpc(response, token, doc, &prepared);
+                co_await write_reply(request, response);
+                co_return;
+            }
+            if (!slots_.try_acquire()) {
+                respond_wire(response, config_, overloaded());
+                co_return;
+            }
+            const Slot admission{slots_};
+            co_await reply_rpc(response, token, doc, nullptr);
+            co_await write_reply(request, response);
+            co_return;
         } catch (const std::exception&) {
             respond(response, Status::internal_server_error);
         }
-        // Keep the admission slot until the response is written, including when
-        // the client reads slowly. The request/response outlive this handler.
-        response.set_delay(true);
-        co_await request.get_conn()->reply();
     }
 
   private:
+    Task<> reply_rpc(Response& response, std::string_view token,
+                           const std::optional<Json>& doc, const PasswordWork* prepared) {
+        auto outcome = co_await coro_io::post(
+            [this, token, &doc, prepared] {
+                return handle_rpc(store_, config_, token, doc, hub_, rate_, prepared);
+            },
+            worker_.get_executor());
+        auto& reply = outcome.value();
+        if (reply.limited) {
+            response.add_header("Retry-After", "1");
+            respond(response, Status::too_many_requests,
+                    reply.body.value_or(R"({"code":"rate_limited","retryable":true})"));
+        } else if (reply.body) {
+            respond(response, Status::ok, std::move(*reply.body));
+        } else {
+            respond(response, Status::no_content);
+        }
+    }
+
     template <typename Operation>
-    LWeb::Task<> serve_wire(LWeb::Request& request, LWeb::Response& response, Operation operation) {
+    Task<> serve_wire(Request& request, Response& response, Operation operation) {
         if (!slots_.try_acquire()) {
             respond_wire(response, config_, wire_error({Error::Overloaded, std::nullopt}));
             co_return;
@@ -313,38 +493,149 @@ class Routes {
         } catch (const std::exception&) {
             respond(response, Status::internal_server_error);
         }
-        response.set_delay(true);
-        co_await request.get_conn()->reply();
+        co_await write_reply(request, response);
     }
 
     template <typename Operation>
-    LWeb::Task<> serve_media(LWeb::Request& request, LWeb::Response& response,
+    Task<> serve_media(Request& request, Response& response,
                              Operation operation) {
-        if (!slots_.try_acquire()) {
-            respond_wire(response, config_, wire_error({Error::Overloaded, std::nullopt}));
+        if (!media_slots_.try_acquire()) {
+            respond_wire(response, config_, overloaded());
             co_return;
         }
-        const Slot slot{slots_};
+        const Slot slot{media_slots_};
+        ByteBudget::Lease buffer(server_detail::http_buffers);
         try {
-            auto outcome = co_await coro_io::post(std::move(operation), worker_.get_executor());
-            respond_media(response, std::move(outcome.value()));
+            auto outcome = co_await coro_io::post(
+                [&operation, &buffer] { return operation(buffer); }, worker_.get_executor());
+            respond_media(response, outcome.value());
+            co_await write_reply(request, response);
         } catch (const std::exception&) {
             respond(response, Status::internal_server_error);
         }
-        response.set_delay(true);
-        co_await request.get_conn()->reply();
     }
 
     const Config& config_;
     Store& store_;
     RequestLifetime requests_;
-    std::atomic<std::uint64_t> revision_{0};
-    std::counting_semaphore<4> slots_{4};
-    std::counting_semaphore<16> waits_{16};
+    NotificationHub hub_;
+    RateLimiter rate_;
+    ByteBudget hint_queue_{2 * 1024 * 1024};
+    ByteBudget ws_input_{2 * 1024 * 1024};
+    std::counting_semaphore<8> slots_{8};
+    std::counting_semaphore<4> media_slots_{4};
+    std::counting_semaphore<2> auth_slots_{2};
+    std::counting_semaphore<256> waits_{256};
+    std::counting_semaphore<512> ws_slots_{512};
+    std::counting_semaphore<8> ws_db_slots_{8};
     asio::thread_pool worker_{1};
+    asio::thread_pool auth_worker_{2};
+    std::counting_semaphore<2> github_slots_{2};
+    std::unique_ptr<asio::thread_pool> github_worker_;
 };
 
-LWeb::Task<> Routes::binary_send(LWeb::Request& request, LWeb::Response& response) {
+Task<> Routes::websocket(Request& request, Response& response) {
+    const RequestGuard active(requests_);
+    if (!active || !ws_slots_.try_acquire()) {
+        respond_wire(response, config_, overloaded());
+        co_return;
+    }
+    const Slot slot{ws_slots_};
+    const auto counts = count_headers(request);
+    if (counts.transfer_encoding || counts.length > 1) {
+        co_await reject_framing(request, response);
+        co_return;
+    }
+    co_await websocket_session(request, response, config_, store_, hub_, worker_, ws_db_slots_,
+                               hint_queue_, ws_input_);
+}
+
+Task<> Routes::rtc_ice_servers(Request& request, Response& response) {
+    const RequestGuard active(requests_);
+    if (!active) {
+        respond_wire(response, config_, overloaded());
+        co_return;
+    }
+    if (request.get_method() != "GET") {
+        response.add_header("Allow", "GET");
+        respond(response, Status::method_not_allowed);
+        co_return;
+    }
+    const auto counts = count_headers(request);
+    if (counts.transfer_encoding || counts.length > 1) {
+        co_await reject_framing(request, response);
+        co_return;
+    }
+    const auto generation = parse_id(request.get_header_value("LIM-Generation"));
+    if (!generation || counts.authorization > 1 || counts.generation != 1) {
+        respond_wire(response, config_, wire_error({Error::InvalidArgument, std::nullopt}));
+        co_return;
+    }
+    const auto token = bearer_token(request.get_header_value("Authorization"));
+    co_await serve_wire(request, response, [this, token, generation = *generation] {
+        return ice_servers(store_, config_, token, generation);
+    });
+}
+
+Task<> Routes::mls(Request& request, Response& response, MlsRoute route) {
+    const RequestBody incoming(request);
+    if (incoming.rejected()) {
+        co_await reject_body_budget(request, response, config_);
+        co_return;
+    }
+    const RequestGuard active(requests_);
+    if (!active) {
+        respond_wire(response, config_, overloaded());
+        co_return;
+    }
+    const auto counts = count_headers(request);
+    if (counts.transfer_encoding || counts.length > 1) {
+        co_await reject_framing(request, response);
+        co_return;
+    }
+    const auto request_id = request.get_header_value("LIM-Request-Id");
+    const bool get =
+        route == MlsRoute::GetIdentity || route == MlsRoute::Welcome || route == MlsRoute::Catalog;
+    const std::string method = get ? "GET" : "POST";
+    if (request.get_method() != method) {
+        response.add_header("Allow", method);
+        respond(response, Status::method_not_allowed);
+        co_return;
+    }
+    const auto generation = parse_id(request.get_header_value("LIM-Generation"));
+    const auto token = bearer_token(request.get_header_value("Authorization"));
+    const auto id =
+        route == MlsRoute::GetIdentity || route == MlsRoute::Welcome || route == MlsRoute::Commit
+            ? parse_id(path_param(request, "id"))
+            : std::optional(Id{});
+    if (!generation || !id || counts.authorization > 1 || counts.generation != 1 ||
+        request_id.size() > 128) {
+        respond_wire(response, config_, wire_error({Error::InvalidArgument, std::nullopt}));
+        co_return;
+    }
+    if (token.empty()) {
+        respond_wire(response, config_,
+                     wire_error({Error::Unauthenticated, std::nullopt}, request_id));
+        co_return;
+    }
+    if (!get && !media_type_is(request.get_header_value("Content-Type"), "application/json")) {
+        respond(response, Status::unsupported_media_type);
+        co_return;
+    }
+    const auto body = request.get_body();
+    ByteBudget::Lease lease(server_detail::http_buffers);
+    if (!lease.try_reserve(body.size() * 2)) {
+        respond_wire(response, config_, overloaded());
+        co_return;
+    }
+    co_await serve_wire(request, response,
+                        [this, route, token, generation = *generation, id = *id, body, request_id] {
+                            return handle_mls(store_, config_, hub_, rate_, route, token,
+                                              generation, id, body, request_id);
+                        });
+}
+
+Task<> Routes::binary_send(Request& request, Response& response) {
     const RequestGuard active(requests_);
     if (!active) {
         respond(response, Status::service_unavailable);
@@ -364,16 +655,26 @@ LWeb::Task<> Routes::binary_send(LWeb::Request& request, LWeb::Response& respons
         respond(response, Status::unsupported_media_type);
         co_return;
     }
-    const auto conversation = parse_id(LWeb::Param(request, "id"));
+    const auto conversation = parse_id(path_param(request, "id"));
     if (!conversation || *conversation == Id{} || counts.authorization > 1) {
         respond_wire(response, config_, wire_error({Error::InvalidArgument, std::nullopt}));
         co_return;
     }
+    std::optional<Id> generation;
+    if (counts.generation > 0) {
+        generation = parse_id(request.get_header_value("LIM-Generation"));
+        if (counts.generation != 1 || !generation) {
+            respond_wire(response, config_, wire_error({Error::InvalidArgument, std::nullopt}));
+            co_return;
+        }
+    }
     const auto token = bearer_token(request.get_header_value("Authorization"));
     const auto body = request.get_body();
-    co_await serve_wire(request, response, [this, token, conversation = *conversation, body] {
-        return append_record(store_, config_, token, conversation, body, revision_);
-    });
+    co_await serve_wire(request, response,
+                        [this, token, conversation = *conversation, generation, body] {
+                            return append_record(store_, config_, token, conversation, generation,
+                                                 body, hub_, rate_);
+                        });
 }
 
 struct ReadRequest {
@@ -382,15 +683,15 @@ struct ReadRequest {
     Read query;
 };
 
-std::optional<ReadRequest> read_request(LWeb::Request& request, const HeaderCounts& counts) {
-    const auto after = parse_sequence(LWeb::Query(request, "after_seq"));
-    const auto conversation = parse_id(LWeb::Param(request, "id"));
+std::optional<ReadRequest> read_request(Request& request, const HeaderCounts& counts) {
+    const auto after = parse_sequence(request.get_query_value("after_seq"));
+    const auto conversation = parse_id(path_param(request, "id"));
     const auto generation = parse_id(request.get_header_value("LIM-Generation"));
     if (!after || !conversation || *conversation == Id{} || !generation ||
         counts.authorization > 1 || counts.generation != 1) {
         return std::nullopt;
     }
-    const auto upper = LWeb::Query(request, "up_to");
+    const auto upper = request.get_query_value("up_to");
     const auto up_to = parse_sequence(upper);
     if (!upper.empty() && !up_to) {
         return std::nullopt;
@@ -400,7 +701,7 @@ std::optional<ReadRequest> read_request(LWeb::Request& request, const HeaderCoun
                        {*conversation, *after, up_to}};
 }
 
-LWeb::Task<> Routes::binary_read(LWeb::Request& request, LWeb::Response& response) {
+Task<> Routes::binary_read(Request& request, Response& response) {
     const RequestGuard active(requests_);
     if (!active) {
         respond(response, Status::service_unavailable);
@@ -421,12 +722,18 @@ LWeb::Task<> Routes::binary_read(LWeb::Request& request, LWeb::Response& respons
         respond_wire(response, config_, wire_error({Error::InvalidArgument, std::nullopt}));
         co_return;
     }
-    co_await serve_wire(request, response, [this, params = *params] {
-        return read_records(store_, config_, params.token, params.generation, params.query);
+    ByteBudget::Lease buffer(server_detail::http_buffers);
+    co_await serve_wire(request, response, [this, params = *params, &buffer] {
+        if (!buffer.try_reserve(kBinaryPageBuffer)) {
+            return overloaded();
+        }
+        auto reply = read_records(store_, config_, params.token, params.generation, params.query);
+        buffer.release(kBinaryPageBuffer - reply.body.capacity());
+        return reply;
     });
 }
 
-LWeb::Task<> Routes::wait(LWeb::Request& request, LWeb::Response& response) {
+Task<> Routes::wait(Request& request, Response& response) {
     const RequestGuard active(requests_);
     if (!active) {
         respond(response, Status::service_unavailable);
@@ -452,50 +759,62 @@ LWeb::Task<> Routes::wait(LWeb::Request& request, LWeb::Response& response) {
         co_return;
     }
     const Slot waiter{waits_};
-    using Clock = std::chrono::steady_clock;
-    auto next_check = Clock::now();
-    const auto deadline = next_check + 5s;
-    auto seen_revision = revision_.load();
-    do {
-        if (requests_.stopping()) {
-            respond(response, Status::service_unavailable);
-            co_return;
-        }
-        const auto now = Clock::now();
-        const auto observed = revision_.load();
-        const bool expired = now >= deadline;
-        const bool due = expired || now >= next_check || observed != seen_revision;
-        if (due && slots_.try_acquire()) {
-            const Slot slot{slots_};
-            try {
-                auto outcome = co_await coro_io::post(
-                    [this, params = *params, final_check = expired] {
-                        return wait_for_events(store_, config_, params.token, params.generation,
-                                               params.query.conversation, params.query.after,
-                                               final_check);
-                    },
-                    worker_.get_executor());
-                auto& reply = outcome.value();
-                if (reply) {
-                    respond_wire(response, config_, std::move(*reply));
-                    co_return;
+    struct WaitState {
+        explicit WaitState(coro_io::ExecutorWrapper<>* executor) : timer(executor) {}
+        coro_io::period_timer timer;
+        bool notified = false;
+    };
+    const auto executor = request.get_conn()->get_executor();
+    const auto state = std::make_shared<WaitState>(executor);
+    const std::weak_ptr<WaitState> weak = state;
+    const Subscription subscription(hub_, [weak, executor, after = params->query.after](Notice n) {
+        if (n.kind != NoticeKind::Hint || n.up_to > after) {
+            asio::post(executor->get_asio_executor(), [weak] {
+                if (const auto waiter = weak.lock()) {
+                    waiter->notified = true;
+                    waiter->timer.cancel();
                 }
-            } catch (const std::exception&) {
-                respond(response, Status::internal_server_error);
+            });
+        }
+    });
+    const auto room = params->query.conversation;
+    (void)hub_.subscribe(subscription.watch(), std::span(&room, 1));
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + 5s;
+    while (!requests_.stopping()) {
+        state->notified = false;
+        const auto now = Clock::now();
+        try {
+            auto outcome = co_await coro_io::post(
+                [this, params = *params, final_check = now >= deadline] {
+                    return wait_for_events(store_, config_, params.token, params.generation,
+                                           params.query.conversation, params.query.after,
+                                           final_check);
+                },
+                worker_.get_executor());
+            auto& reply = outcome.value();
+            if (reply) {
+                respond_wire(response, config_, std::move(*reply));
                 co_return;
             }
-            seen_revision = observed;
-            // Recheck even if an embedded writer changes the database out of process.
-            next_check = now + 1s;
-        } else if (expired) {
-            respond_wire(response, config_, wire_error({Error::Overloaded, std::nullopt}));
+        } catch (const std::exception&) {
+            respond(response, Status::internal_server_error);
             co_return;
         }
-        co_await coro_io::sleep_for(100ms, request.get_conn()->get_executor());
-    } while (true);
+        if (!state->notified && !requests_.stopping()) {
+            state->timer.expires_at(std::min(deadline, now + 1s));
+            co_await state->timer.async_await();
+        }
+    }
+    respond_wire(response, config_, overloaded());
 }
 
-LWeb::Task<> Routes::media_upload(LWeb::Request& request, LWeb::Response& response) {
+Task<> Routes::media_upload(Request& request, Response& response) {
+    const RequestBody incoming(request);
+    if (incoming.rejected()) {
+        co_await reject_body_budget(request, response, config_);
+        co_return;
+    }
     const RequestGuard active(requests_);
     if (!active) {
         respond(response, Status::service_unavailable);
@@ -511,7 +830,7 @@ LWeb::Task<> Routes::media_upload(LWeb::Request& request, LWeb::Response& respon
         co_await reject_framing(request, response);
         co_return;
     }
-    const auto conversation = parse_id(LWeb::Param(request, "id"));
+    const auto conversation = parse_id(path_param(request, "id"));
     const auto generation = parse_id(request.get_header_value("LIM-Generation"));
     if (!conversation || *conversation == Id{} || !generation || counts.authorization > 1 ||
         counts.generation != 1) {
@@ -522,15 +841,20 @@ LWeb::Task<> Routes::media_upload(LWeb::Request& request, LWeb::Response& respon
     const std::string mime(request.get_header_value("Content-Type"));
     const std::string filename(request.get_header_value("X-LIM-Filename"));
     const auto body = request.get_body();
-    co_await serve_media(
-        request, response,
-        [this, token, generation = *generation, conversation = *conversation, mime, filename, body] {
-            return upload_media_single(store_, config_, token, generation, conversation, mime,
-                                       filename, body);
-        });
+    co_await serve_media(request, response,
+                         [this, token, generation = *generation, conversation = *conversation, mime,
+                          filename, body](ByteBudget::Lease&) {
+                             return upload_media_single(store_, config_, token, generation,
+                                                        conversation, mime, filename, body);
+                         });
 }
 
-LWeb::Task<> Routes::media_init(LWeb::Request& request, LWeb::Response& response) {
+Task<> Routes::media_init(Request& request, Response& response) {
+    const RequestBody incoming(request);
+    if (incoming.rejected()) {
+        co_await reject_body_budget(request, response, config_);
+        co_return;
+    }
     const RequestGuard active(requests_);
     if (!active) {
         respond(response, Status::service_unavailable);
@@ -550,7 +874,7 @@ LWeb::Task<> Routes::media_init(LWeb::Request& request, LWeb::Response& response
         respond(response, Status::unsupported_media_type);
         co_return;
     }
-    const auto conversation = parse_id(LWeb::Param(request, "id"));
+    const auto conversation = parse_id(path_param(request, "id"));
     const auto generation = parse_id(request.get_header_value("LIM-Generation"));
     if (!conversation || *conversation == Id{} || !generation || counts.authorization > 1 ||
         counts.generation != 1) {
@@ -559,14 +883,20 @@ LWeb::Task<> Routes::media_init(LWeb::Request& request, LWeb::Response& response
     }
     const std::string token(bearer_token(request.get_header_value("Authorization")));
     const auto body = request.get_body();
-    co_await serve_media(
-        request, response,
-        [this, token, generation = *generation, conversation = *conversation, body] {
-            return init_media_upload(store_, config_, token, generation, conversation, body);
-        });
+    co_await serve_media(request, response,
+                         [this, token, generation = *generation, conversation = *conversation,
+                          body](ByteBudget::Lease&) {
+                             return init_media_upload(store_, config_, token, generation,
+                                                      conversation, body);
+                         });
 }
 
-LWeb::Task<> Routes::media_chunk(LWeb::Request& request, LWeb::Response& response) {
+Task<> Routes::media_chunk(Request& request, Response& response) {
+    const RequestBody incoming(request);
+    if (incoming.rejected()) {
+        co_await reject_body_budget(request, response, config_);
+        co_return;
+    }
     const RequestGuard active(requests_);
     if (!active) {
         respond(response, Status::service_unavailable);
@@ -582,9 +912,9 @@ LWeb::Task<> Routes::media_chunk(LWeb::Request& request, LWeb::Response& respons
         co_await reject_framing(request, response);
         co_return;
     }
-    const auto conversation = parse_id(LWeb::Param(request, "id"));
-    const auto media_id = parse_id(LWeb::Param(request, "media_id"));
-    const auto chunk_index = parse_sequence(LWeb::Param(request, "index"));
+    const auto conversation = parse_id(path_param(request, "id"));
+    const auto media_id = parse_id(path_param(request, "media_id"));
+    const auto chunk_index = parse_sequence(path_param(request, "index"));
     const auto generation = parse_id(request.get_header_value("LIM-Generation"));
     if (!conversation || *conversation == Id{} || !media_id || *media_id == Id{} || !chunk_index ||
         !generation || counts.authorization > 1 || counts.generation != 1) {
@@ -595,13 +925,19 @@ LWeb::Task<> Routes::media_chunk(LWeb::Request& request, LWeb::Response& respons
     const auto body = request.get_body();
     co_await serve_media(request, response,
                          [this, token, generation = *generation, conversation = *conversation,
-                          media_id = *media_id, chunk_index = *chunk_index, body] {
+                          media_id = *media_id, chunk_index = *chunk_index,
+                          body](ByteBudget::Lease&) {
                              return upload_media_chunk(store_, config_, token, generation,
                                                        conversation, media_id, chunk_index, body);
                          });
 }
 
-LWeb::Task<> Routes::media_complete(LWeb::Request& request, LWeb::Response& response) {
+Task<> Routes::media_complete(Request& request, Response& response) {
+    const RequestBody incoming(request);
+    if (incoming.rejected()) {
+        co_await reject_body_budget(request, response, config_);
+        co_return;
+    }
     const RequestGuard active(requests_);
     if (!active) {
         respond(response, Status::service_unavailable);
@@ -621,8 +957,8 @@ LWeb::Task<> Routes::media_complete(LWeb::Request& request, LWeb::Response& resp
         respond(response, Status::unsupported_media_type);
         co_return;
     }
-    const auto conversation = parse_id(LWeb::Param(request, "id"));
-    const auto media_id = parse_id(LWeb::Param(request, "media_id"));
+    const auto conversation = parse_id(path_param(request, "id"));
+    const auto media_id = parse_id(path_param(request, "media_id"));
     const auto generation = parse_id(request.get_header_value("LIM-Generation"));
     if (!conversation || *conversation == Id{} || !media_id || *media_id == Id{} || !generation ||
         counts.authorization > 1 || counts.generation != 1) {
@@ -633,13 +969,13 @@ LWeb::Task<> Routes::media_complete(LWeb::Request& request, LWeb::Response& resp
     const auto body = request.get_body();
     co_await serve_media(request, response,
                          [this, token, generation = *generation, conversation = *conversation,
-                          media_id = *media_id, body] {
+                          media_id = *media_id, body](ByteBudget::Lease&) {
                              return complete_media_upload(store_, config_, token, generation,
                                                           conversation, media_id, body);
                          });
 }
 
-LWeb::Task<> Routes::media_download(LWeb::Request& request, LWeb::Response& response) {
+Task<> Routes::media_download(Request& request, Response& response) {
     const RequestGuard active(requests_);
     if (!active) {
         respond(response, Status::service_unavailable);
@@ -655,8 +991,8 @@ LWeb::Task<> Routes::media_download(LWeb::Request& request, LWeb::Response& resp
         co_await reject_framing(request, response);
         co_return;
     }
-    const auto conversation = parse_id(LWeb::Param(request, "id"));
-    const auto media_id = parse_id(LWeb::Param(request, "media_id"));
+    const auto conversation = parse_id(path_param(request, "id"));
+    const auto media_id = parse_id(path_param(request, "media_id"));
     const auto generation = parse_id(request.get_header_value("LIM-Generation"));
     if (!conversation || *conversation == Id{} || !media_id || *media_id == Id{} || !generation ||
         counts.authorization > 1 || counts.generation != 1) {
@@ -667,60 +1003,117 @@ LWeb::Task<> Routes::media_download(LWeb::Request& request, LWeb::Response& resp
     const std::string range(request.get_header_value("Range"));
     co_await serve_media(request, response,
                          [this, token, generation = *generation, conversation = *conversation,
-                          media_id = *media_id, range] {
+                          media_id = *media_id, range](ByteBudget::Lease& buffer) {
                              return download_media(store_, config_, token, generation, conversation,
-                                                   media_id, range);
+                                                   media_id, range, buffer);
                          });
+}
+
+void respond_route_error(Response& response, std::string_view message) {
+    auto error = Json::object();
+    error.set("code", "INTERNAL_SERVER_ERROR");
+    error.set("message", message);
+    auto body = Json::object();
+    body.set("error", error);
+    respond(response, Status::internal_server_error, body.dump());
+}
+
+void route_any(cinatra::coro_http_server& app, std::string path, auto handler) {
+    using enum cinatra::http_method;
+    app.set_http_handler<GET, HEAD, POST, PUT, PATCH, DEL, OPTIONS>(
+        std::move(path), [handler = std::move(handler)](Request& request, Response& response) -> Task<> {
+            try {
+                co_await handler(request, response);
+            } catch (const std::exception& error) {
+                respond_route_error(response, error.what());
+            } catch (...) {
+                respond_route_error(response, "unknown exception");
+            }
+        });
 }
 
 } // namespace
 
 int serve(const Config& config, Store& store) {
     Routes routes(config, store);
-    LWeb::Application app({
-        .address = "127.0.0.1",
-        .port = config.port,
-        .threads = 1,
-        .max_body_size = kRpcRequestBytes,
-        .max_header_size = 8 * 1024,
-        .idle_timeout = 30s,
-    });
-    app.Native().set_shrink_to_fit(true);
-    app.Any("/health/live", [](LWeb::Request& request, LWeb::Response& response) {
+    cinatra::coro_http_server app(1, config.port, "127.0.0.1");
+    app.set_max_http_body_size(kMlsRequestBytes);
+    app.set_max_http_header_size(8 * 1024);
+    app.set_timeout_duration(70s);
+    app.set_shrink_to_fit(true);
+    app.set_no_delay(true);
+    app.set_http_handler<cinatra::GET>(
+        "/v1/ws", [&routes](Request& req, Response& resp) -> Task<> {
+            co_await routes.websocket(req, resp);
+        });
+    app.set_http_handler<cinatra::POST>(
+        "/v1/auth/github/exchange",
+        [&routes](Request& req, Response& resp) -> Task<> {
+            co_await routes.github_exchange(req, resp);
+        });
+    const auto rest = [&](std::string path, MlsRoute route) {
+        route_any(app, std::move(path), [&routes, route](Request& req, Response& resp) {
+            return routes.mls(req, resp, route);
+        });
+    };
+    const auto route = [&](std::string path, auto method) {
+        route_any(app, std::move(path), [&routes, method](Request& req, Response& resp) {
+            return std::invoke(method, routes, req, resp);
+        });
+    };
+    rest("/v1/identity", MlsRoute::RegisterIdentity);
+    rest("/v1/accounts/:id/identity", MlsRoute::GetIdentity);
+    rest("/v1/key-packages", MlsRoute::Upload);
+    rest("/v1/key-packages/claim", MlsRoute::Claim);
+    rest("/v1/conversations", MlsRoute::Create);
+    rest("/v1/conversations/:id/commits", MlsRoute::Commit);
+    rest("/v1/conversations/:id/welcome", MlsRoute::Welcome);
+    rest("/v1/sync/catalog", MlsRoute::Catalog);
+    route_any(app, "/health/live", [](Request& request, Response& response) -> Task<> {
         if (request.get_method() == "GET") {
             respond(response, Status::ok, R"({"status":"live"})");
         } else {
             response.add_header("Allow", "GET");
             respond(response, Status::method_not_allowed);
         }
+        co_return;
     });
-    app.Any("/health/ready", &routes, &Routes::ready);
-    app.Any("/rpc", &routes, &Routes::rpc);
-    app.Any("/v1/conversations/:id/messages", &routes, &Routes::binary_send);
-    app.Any("/v1/conversations/:id/events", &routes, &Routes::binary_read);
-    app.Any("/v1/conversations/:id/wait", &routes, &Routes::wait);
-    app.Any("/v1/conversations/:id/media", &routes, &Routes::media_upload);
-    app.Any("/v1/conversations/:id/media/:media_id", &routes, &Routes::media_download);
-    app.Any("/v1/conversations/:id/media-uploads", &routes, &Routes::media_init);
-    app.Any("/v1/conversations/:id/media-uploads/:media_id/chunks/:index", &routes,
-            &Routes::media_chunk);
-    app.Any("/v1/conversations/:id/media-uploads/:media_id/complete", &routes,
-            &Routes::media_complete);
+    route("/health/ready", &Routes::ready);
+    route("/rpc", &Routes::rpc);
+    route("/v1/rtc/ice-servers", &Routes::rtc_ice_servers);
+    route("/v1/conversations/:id/messages", &Routes::binary_send);
+    route("/v1/conversations/:id/events", &Routes::binary_read);
+    route("/v1/conversations/:id/wait", &Routes::wait);
+    route("/v1/conversations/:id/media", &Routes::media_upload);
+    route("/v1/conversations/:id/media/:media_id", &Routes::media_download);
+    route("/v1/conversations/:id/media-uploads", &Routes::media_init);
+    route("/v1/conversations/:id/media-uploads/:media_id/chunks/:index", &Routes::media_chunk);
+    route("/v1/conversations/:id/media-uploads/:media_id/complete", &Routes::media_complete);
 
     asio::io_context signals;
     asio::signal_set stop(signals, SIGINT, SIGTERM);
     stop.async_wait([&signals](std::error_code, int) { signals.stop(); });
-    auto running = app.Start();
+    asio::steady_timer call_expiry(signals);
+    const std::function<void(std::error_code)> expire = [&](std::error_code error) {
+        if (!error) {
+            routes.expire_calls();
+            call_expiry.expires_after(1s);
+            call_expiry.async_wait(expire);
+        }
+    };
+    call_expiry.expires_after(1s);
+    call_expiry.async_wait(expire);
+    auto running = app.async_start();
     if (running.hasResult() && running.value()) {
         std::cerr << "lim-server: cannot bind the loopback listener\n";
         return 1;
     }
-    std::cout << "listening 127.0.0.1:" << app.Port() << std::endl;
+    std::cout << "listening 127.0.0.1:" << app.port() << std::endl;
     signals.run();
     // Let application timers and database coroutines release their request state
-    // while the LWeb I/O executor can still resume them.
+    // while the HTTP I/O executor can still resume them.
     routes.stop_and_wait();
-    app.Stop();
+    app.stop();
     return 0;
 }
 

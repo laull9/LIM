@@ -2,8 +2,8 @@ module;
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <libpq-fe.h>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -71,9 +71,9 @@ class PostgresRows final : public Rows {
 
     std::string_view text(int column) const override {
         const auto value = bytes(column);
-        return value.empty() ? std::string_view{}
-                             : std::string_view(reinterpret_cast<const char*>(value.data()),
-                                                value.size());
+        return value.empty()
+                   ? std::string_view{}
+                   : std::string_view(reinterpret_cast<const char*>(value.data()), value.size());
     }
 
   private:
@@ -108,25 +108,31 @@ class PostgresDatabase final : public Database {
 
     void rollback() noexcept override { PQclear(PQexec(db_.get(), "ROLLBACK")); }
 
-    std::unique_ptr<Rows> query(const char* sql,
-                                std::initializer_list<Parameter> parameters) override {
-        std::vector<std::string> numbers(parameters.size());
+    std::unique_ptr<Rows> query(const char* sql, std::span<const Parameter> parameters) override {
+        std::vector<std::string> strings(parameters.size());
         std::vector<const char*> values;
         std::vector<int> lengths;
         std::vector<int> formats;
         for (std::size_t index = 0; const auto& parameter : parameters) {
             if (const auto* number = std::get_if<std::int64_t>(&parameter)) {
-                numbers[index] = std::to_string(*number);
-                values.push_back(numbers[index].c_str());
+                strings[index] = std::to_string(*number);
+                values.push_back(strings[index].c_str());
                 lengths.push_back(0);
                 formats.push_back(0);
             } else if (const auto* text = std::get_if<std::string_view>(&parameter)) {
-                values.push_back(text->data());
-                lengths.push_back(static_cast<int>(text->size()));
+                if (text->find('\0') != text->npos) {
+                    throw DatabaseError{};
+                }
+                strings[index] = *text;
+                values.push_back(strings[index].c_str());
+                lengths.push_back(0);
                 formats.push_back(0);
             } else {
                 const auto bytes = std::get<Bytes>(parameter);
-                values.push_back(reinterpret_cast<const char*>(bytes.data()));
+                if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+                    throw DatabaseError{};
+                }
+                values.push_back(bytes.empty() ? "" : reinterpret_cast<const char*>(bytes.data()));
                 lengths.push_back(static_cast<int>(bytes.size()));
                 formats.push_back(1);
             }

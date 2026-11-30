@@ -81,6 +81,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path, help="xmake 构建出来的 lim-server 路径")
     parser.add_argument("--web-port", type=int, default=5173)
+    parser.add_argument("--preview", action="store_true", help="从已有的 web/dist 启动生产预览")
     args = parser.parse_args()
     server = args.server.resolve()
     vite = WEB_ROOT / "node_modules" / "vite" / "bin" / "vite.js"
@@ -98,13 +99,22 @@ def main():
     with ExitStack() as stack:
         directory = Path(stack.enter_context(TemporaryDirectory(prefix="lim-web-")))
         config = directory / "lim.json"
-        config.write_text(json.dumps({
+        settings = {
             "port": 0,
             "generation": generation,
             "storage": {"backend": "sqlite", "file": "demo.db"},
             "operator_token_sha256": token_digest(operator),
             "devices": [],
-        }), encoding="utf-8")
+            "passkey_origin": f"http://localhost:{args.web_port}",
+        }
+        if client_id := os.environ.get("LIM_GITHUB_CLIENT_ID"):
+            if not os.environ.get("LIM_GITHUB_CLIENT_SECRET"):
+                parser.error("启用 GitHub 登录还需要 LIM_GITHUB_CLIENT_SECRET。")
+            github = {"client_id": client_id, "public_origin": f"http://127.0.0.1:{args.web_port}"}
+            if origin := os.environ.get("LIM_GITHUB_ORIGIN"):
+                github["origin"] = origin
+            settings["github"] = github
+        config.write_text(json.dumps(settings), encoding="utf-8")
 
         lim_server = stack.enter_context(process([server, "--config", config], stdout=PIPE, text=True))
         port = server_port(lim_server)
@@ -126,13 +136,15 @@ def main():
                 "text": message,
             })
 
-        print(f"Web 客户端  http://127.0.0.1:{args.web_port}/", flush=True)
+        print(f"Web 客户端  http://localhost:{args.web_port}/", flush=True)
+        if "github" in settings:
+            print(f"GitHub 登录调试入口  {settings['github']['public_origin']}/", flush=True)
         print("在两个独立浏览器上下文分别登录（普通标签页会共享刷新令牌）：", flush=True)
         print(f"Alice  用户名 alice  密码 {password}", flush=True)
         print(f"Bob    用户名 bob    密码 {password}", flush=True)
         print("登录后浏览器会自动登记设备，并继承账号已有的会话目录。", flush=True)
         frontend = stack.enter_context(process(
-            ["node", vite, "--host", "127.0.0.1", "--port", str(args.web_port), "--strictPort"],
+            ["node", vite, *(["preview"] if args.preview else []), "--host", "127.0.0.1", "--port", str(args.web_port), "--strictPort"],
             cwd=WEB_ROOT, env={**os.environ, "LIM_SERVER_URL": f"http://127.0.0.1:{port}"},
         ))
         return frontend.wait()

@@ -271,37 +271,64 @@
 }
 
 .wave {
+  position: relative;
+  flex: 1;
+  min-width: 48px;
+  height: 28px;
+  border-radius: 4px;
+}
+
+.wave:focus-within {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.waveBars {
   display: flex;
   align-items: center;
   gap: 2px;
-  height: 28px;
-  flex: 1;
+  height: 100%;
+  pointer-events: none;
+}
+
+.waveSeek {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: ew-resize;
 }
 
 .bar {
-  width: 3px;
+  flex: 1 1 3px;
+  min-width: 1px;
   border-radius: 999px;
   background: currentColor;
   opacity: 0.35;
-  transition: opacity 0.2s;
 }
 
 .bar[data-played="true"] {
   opacity: 1;
 }
 
-.voice[data-playing="true"] .bar[data-played="true"] {
-  animation: pulseBar 0.9s ease-in-out infinite;
+.voiceRate {
+  min-width: 2.25rem;
+  min-height: 1.75rem;
+  border-radius: 6px;
+  background: color-mix(in oklab, currentColor 12%, transparent);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
 }
 
-@keyframes pulseBar {
-  0%,
-  100% {
-    transform: scaleY(1);
-  }
-  50% {
-    transform: scaleY(0.72);
-  }
+.unheardVoice {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--coral);
 }
 
 /* ───────── typing indicator ───────── */
@@ -537,4 +564,37 @@
 .meta span[data-failed="true"] {
   color: var(--coral);
   font-weight: 800;
+}
+
+.callRecord {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: min(176px, 50vw);
+}
+
+.callRecordIcon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  color: var(--accent-foreground);
+  background: var(--accent);
+}
+
+.callRecord strong,
+.callRecord small {
+  display: block;
+  white-space: nowrap;
+}
+
+.callRecord small {
+  font-size: .75rem;
+}
+
+.callRecord > :nth-child(3) {
+  margin-left: auto;
 }

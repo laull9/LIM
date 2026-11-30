@@ -32,3 +32,17 @@ macOS arm64、Homebrew Clang 23.1.6、SQLite 3.54.1、PostgreSQL 18.3。改动�
 | PostgreSQL | 8.898 / 11.188 | 1.668 / 1.829 |
 
 空页 P50 两个后端均下降约 31%。1 KiB 写入在这组负载下基本持平。固定大页改走二进制 HTTP 后，P50 分别缩短至原来的约 1/12 和 1/5。生产连接数、RSS、跨主机网络和 TLS 的测量列在路线图中。
+
+## 256 个 WebSocket 订阅端
+
+每轮启动一套独立数据库，在 32 个双人会话和 32 个六人会话间轮流提交 1 KiB 二进制消息。256 个设备同时认证并订阅，收到提示后用 REST 拉取事件页。另建一个连接订阅全部 64 个会话，暂停读取 45 秒后检查回收情况。默认速率 20 条/秒，运行 65 秒。
+
+```sh
+xmake f -m release --toolchain=clang -o build/xmake
+xmake build lim-server
+server=build/xmake/macosx/arm64/release/lim-server
+python3 -B benchmarks/scale_256.py --server "$server" --backend sqlite
+python3 -B benchmarks/scale_256.py --server "$server" --backend postgresql
+```
+
+JSON 输出包含提交成功与失败数、提示和事件投递数、慢读连接观察到的关闭情况、服务端 RSS，以及从发起提交到收到回执、提示、事件页三个阶段的 P50、P95、P99。PostgreSQL 轮次同样使用 `LIM_PG_BINDIR`。使用 `--duration 5` 可缩短运行时间，长轮次才检查慢读连接回收。额外的 `--rate 80` 轮次可观察连接在空闲期限前的回收表现。

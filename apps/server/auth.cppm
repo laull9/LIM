@@ -12,12 +12,12 @@ module;
 #include <system_error>
 #include <vector>
 
-#include <LString.hpp>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
 export module lim.server.auth;
+import lim.server.encoding;
 import lim.storage;
 
 export namespace lim::server {
@@ -129,7 +129,7 @@ std::optional<std::string> normalized_username(std::string_view input) {
 
 bool valid_display_name(std::string_view input) {
     const auto value = trim(input);
-    return !value.empty() && value.size() <= 48 && LString::valid_utf8(value);
+    return !value.empty() && value.size() <= 48 && valid_utf8(value);
 }
 
 std::optional<std::string> hash_password(std::string_view password) {

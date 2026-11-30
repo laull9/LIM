@@ -72,6 +72,7 @@ struct Event {
     Id sender_account;
     std::string username;
     std::string display_name;
+    Sequence created_at = 0;
 };
 
 struct Page {
@@ -94,7 +95,10 @@ enum class Error {
     CursorExpired,
     RecoveryRequired,
     Overloaded,
-    TemporarilyUnavailable
+    TemporarilyUnavailable,
+    EmailTaken,
+    IdentityInUse,
+    LoginTicketExpired
 };
 
 struct Failure {

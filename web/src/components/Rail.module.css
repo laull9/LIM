@@ -175,3 +175,8 @@
     left: -9px;
   }
 }
+
+.count[data-pending="false"] {
+  background: var(--deep-2);
+  color: var(--foam);
+}

@@ -12,7 +12,7 @@ function main()
 
     cprint("${bright}→ 启动完整开发环境（临时 SQLite + 演示账号 + Vite）")
     print("   lim-server " .. bin)
-    print("   Web        http://127.0.0.1:" .. port .. "/")
+    print("   Web        http://localhost:" .. port .. "/")
     print("   演示账号与密码由 web/demo.py 打印；Ctrl+C 停止并清理临时数据库。")
     dev.run_foreground("web/demo.py", "python3",
         {"-B", dev.demo_script(), bin, "--web-port", tostring(port)},

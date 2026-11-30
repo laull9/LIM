@@ -1,20 +1,23 @@
 # LIM
 
-LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。当前账号版已贯通注册、登录、刷新恢复、自动设备登记、用户查找、私聊/小群创建、宿主可读文字收发、离线缓存和跨会话待发投递。消息仍为 `host`/宿主可读模式，MLS 端到端加密尚未实现。存储使用 SQLite 文件或 PostgreSQL，两种后端共享有序事件日志、幂等重试、补齐、恢复代次和保留期契约；`lim-server` 提供 JSON-RPC 2.0、二进制 HTTP 和长轮询。WebSocket 仍为后续路线。
+LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。当前已贯通通行密钥注册和登录、用户名或邮箱密码登录、可选 GitHub 登录、令牌轮换、自动设备登记、完整通讯录（好友申请、备注/分组/星标、拉黑与隐私策略）、私聊/小群创建、默认 MLS 端到端加密聊天（基于 RFC 9420 `ts-mls@1.6.4` 与客户端 AES-256-GCM 加密附件）与宿主可读 (`host`) 模式、语音消息增强与 WebRTC 1v1 语音通话信令。存储使用 SQLite 文件或 PostgreSQL（Schema v7，支持 v1–v6 自动迁移），双库共享有序事件日志、幂等重试、补齐、恢复代次与保留期契约；`lim-server` 提供 JSON-RPC 2.0、二进制 HTTP、按会话唤醒长轮询、鉴权 WebSocket (`lim.v1`) 与按需 Range 媒体传输。
 
 | xmake 目标 | 模块 | 职责 |
 | --- | --- | --- |
 | `lim_core` | `lim.chat`、`lim.frame` | 发送与补齐接口、值类型、有界二进制拆帧 |
 | `lim_storage` | `lim.storage` | 运行时选择 SQLite 或 PostgreSQL，初始化存储并实现 `Chat` 与可信宿主管理 |
-| `lim-server` | 独立服务 | JSON-RPC 2.0、二进制 HTTP 和长轮询 |
+| `lim-server` | 独立服务 | JSON-RPC 2.0、二进制 HTTP、长轮询、WebSocket (`lim.v1`)、MLS 目录/投递与 WebRTC 信令 |
 | `lim_frame_test`、`lim_storage_test` | 测试入口 | 拆帧单测与两种真实数据库的共享契约测试 |
+
+## Docker 部署
+
+GHCR 镜像发布后，在仓库根目录运行 `docker compose up -d`，然后打开 [localhost:8080](http://localhost:8080/)。镜像内包含 Web 前端、`lim-server` 和同源反向代理，SQLite 与配置保存在数据卷。部署公网域名、从源码构建和选择镜像版本见 [容器部署](docs/deployment.md)。
 
 ## 构建与测试
 
-需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。
+需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。构建独立服务还需要 libcurl 7.85+ 和 libfido2 1.14+ 开发包。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。xmake 会获取固定版本的 standalone Asio 1.36.0 和 yyjson 0.12.0。
 
 ```sh
-git submodule update --init inc/ltool
 xmake f -m debug --toolchain=clang -o build/xmake
 xmake
 xmake test --output-on-failure
@@ -32,6 +35,18 @@ xmake f -m release --toolchain=clang -o build/xmake
 xmake test --output-on-failure
 ```
 
+ASan 和 UBSan 使用独立的 xmake 配置目录和构建目录。这样 Clang 只会读取这套编译选项生成的模块接口。以下命令在子 shell 中运行，结束后回到原配置。
+
+```sh
+(
+  set -e
+  export XMAKE_CONFIGDIR="$PWD/build/xmake/asan-config"
+  xmake f -m debug --toolchain=clang -o build/xmake/asan --policies=build.sanitizer.address,build.sanitizer.undefined
+  xmake
+  xmake test --output-on-failure
+)
+```
+
 ## 开发任务（xmake 插件）
 
 `scripts/xmake/plugins/` 提供一组项目级 xmake 插件，把常用手工命令收敛成 `xmake dev*`。`xmake --help` 的 Plugins 段会列出它们，`xmake <任务> --help` 查看选项。
@@ -41,7 +56,7 @@ xmake test --output-on-failure
 | `xmake dev` | 一键完整开发环境：构建 `lim-server`、临时 SQLite、注册 `alice` / `bob` 演示账号、启动 Vite。 |
 | `xmake dev-server` | 只启动后端，使用 `build/dev/` 下的持久开发数据库，默认监听 7400。 |
 | `xmake dev-web` | 只启动 Vite，默认把 `/rpc`、`/v1/` 代理到 `127.0.0.1:7400`。 |
-| `xmake dev-check` | 一键校验：`xmake test` 全套 + `pnpm lint` + `pnpm build`。 |
+| `xmake dev-check` | 运行两种数据库的 C++ 测试，以及 Web 的 lint、单元测试和生产构建。加 `--web-only` 可单独检查前端。 |
 | `xmake dev-config` | 生成或查看开发配置、本地操作员令牌（`--show`），不启动服务。 |
 | `xmake dev-clean` | 清理 `build/dev/` 下的数据库、配置与令牌（`--dry-run` 仅预览）。 |
 
@@ -49,7 +64,7 @@ xmake test --output-on-failure
 
 ```sh
 xmake dev-server   # 终端 1：后端，首次运行会自动构建
-xmake dev-web      # 终端 2：前端 http://127.0.0.1:5173/
+xmake dev-web      # 终端 2：前端 http://localhost:5173/
 ```
 
 只想快速看演示时，一条命令即可（每次都是全新的临时数据库）：
@@ -58,7 +73,11 @@ xmake dev-web      # 终端 2：前端 http://127.0.0.1:5173/
 xmake dev
 ```
 
-打开 [本地客户端](http://127.0.0.1:5173/)，用终端打印的 `alice` / `bob` 与统一密码 `lim-demo-pass` 分别在两个独立浏览器上下文登录。
+打开 [本地客户端](http://localhost:5173/)，用终端打印的 `alice` / `bob` 与统一密码 `lim-demo-pass` 分别在两个独立浏览器上下文登录。
+
+体验通行密钥时打开 [localhost 入口](http://localhost:5173/)，在首屏点「用设备解锁创建账号」。两种本地开发启动方式都默认启用该入口。正式站点通过 `passkey_origin` 指定 HTTPS 源地址。[通行密钥配置](docs/rpc.md#通行密钥)
+
+单独启动前后端时，自定义 Web 端口要给两侧相同的值，例如 `xmake dev-server --web-port=5180` 和 `xmake dev-web --port=5180`。
 
 几个约定：
 
@@ -80,11 +99,11 @@ xmake project -k compile_commands --lsp=clangd build/ide
 
 ## 独立服务
 
-`lim-server` 使用 LTool 的 LWeb 和 LJson，通过 `--config FILE` 启动。依赖、设备和操作员凭据配置、方法表及请求示例见 [JSON-RPC 2.0](docs/rpc.md)。原始正文收发和低开销在线提示见 [二进制 HTTP](docs/protocol.md)。
+`lim-server` 通过 `--config FILE` 启动。依赖、设备和操作员凭据配置、方法表及请求示例见 [JSON-RPC 2.0](docs/rpc.md)。原始正文收发和低开销在线提示见 [二进制 HTTP](docs/protocol.md)。
 
 [LIM Web demo](web/README.md#启动双端-demo) 用临时 SQLite 数据库注册两个演示账号、登录并自动登记设备，在两个隔离浏览器上下文中完成收发。也可以连接现有服务；受控设备令牌入口仍然保留。
 
-当前账号密码由 OpenSSL scrypt 保存，访问/刷新令牌只保存 SHA-256 摘要并支持轮换、注销和设备撤销。服务端仍可读取 `host` 会话正文，不能把它当作端到端加密使用；[MLS 设计](docs/security.md)尚未落地。
+当前账号密码由 OpenSSL scrypt（独立双线程 CPU 池）保存，访问/刷新令牌只保存 SHA-256 摘要并支持轮换、注销和设备撤销。默认支持 MLS 端到端加密（[MLS 设计](docs/security.md)），服务端作为 Delivery Service 与 Key Directory，仅 `host` 模式会话可由服务端读取正文。
 
 ## 首版 demo
 
@@ -152,5 +171,6 @@ lim::Result<lim::Receipt> send_reply(lim::Chat& chat, const lim::Session& sessio
 - [双库备份与恢复](docs/recovery.md)
 - [回环性能基准](benchmarks/README.md)
 - [加密与信任设计](docs/security.md)
+- [语音消息、通话与通讯录设计](docs/voice-and-contacts.md)
 - [实施与验收](docs/roadmap.md)
 - [工程约定](AGENTS.md)

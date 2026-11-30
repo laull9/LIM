@@ -17,20 +17,18 @@ jobs:
         mode: [debug, release]
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: recursive
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: '3.1.2'
       - name: Install compiler and database dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-20 clang-tools-20 llvm-20 libc++-20-dev libc++abi-20-dev pkg-config libsqlite3-dev libpq-dev postgresql-16 libssl-dev
+          sudo apt-get install -y clang-20 clang-tools-20 llvm-20 libc++-20-dev libc++abi-20-dev pkg-config libsqlite3-dev libpq-dev postgresql-16 libssl-dev libcurl4-openssl-dev libfido2-dev
       - name: Build and test
         env:
           LIM_PG_BINDIR: /usr/lib/postgresql/16/bin
         run: |
-          xmake f -m ${{ matrix.mode }} --toolchain=clang --bin=/usr/lib/llvm-20/bin --runtimes=c++_shared -o build/xmake
+          xmake f -y -m ${{ matrix.mode }} --toolchain=clang --bin=/usr/lib/llvm-20/bin --runtimes=c++_shared -o build/xmake
           xmake
           xmake test --output-on-failure
 
@@ -50,8 +48,9 @@ jobs:
       - name: Install Web dependencies
         working-directory: web
         run: pnpm install --frozen-lockfile
-      - name: Lint and build Web client
+      - name: Lint, test and build Web client
         working-directory: web
         run: |
           pnpm lint
+          pnpm test
           pnpm build

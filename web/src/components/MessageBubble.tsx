@@ -1,9 +1,9 @@
 import {
   Bell, Check, CheckCheck, Clock3, Copy, CornerUpLeft, Download, FileText, Film,
-  MapPin, Maximize2, MoreHorizontal, Pause, Pin, Play, RotateCcw, SmilePlus,
+  MapPin, Maximize2, MoreHorizontal, Phone, Pin, RotateCcw, SmilePlus,
   Trash2, TriangleAlert,
 } from 'lucide-react'
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useState } from 'react'
 import styles from './Message.module.css'
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
@@ -11,11 +11,13 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import { useChat } from '../chat/chat-context'
-import { downloadMedia, useMediaUrl } from '../chat/media'
+import { useMediaDownload, useMediaUrl } from '../chat/media'
 import { avatarInitials, roomColor } from '../chat/naming'
 import {
-  formatBytes, formatClock, formatDuration, QUICK_REACTIONS, summarizeProjected,
+  CALL_OUTCOME_LABEL, formatBytes, formatClock, formatDuration, QUICK_REACTIONS, summarizeProjected,
 } from '../chat/rich-message'
+import { CallButton } from './CallOverlay'
+import { VoicePlayer } from './VoicePlayer'
 import type { MediaRef, ProjectedMessage } from '../chat/rich-message'
 
 const INLINE_RE = /(\*\*[^*\n]+\*\*|_[^_\n]+_|`[^`\n]+`|@[\u4e00-\u9fa5A-Za-z0-9_]+|https?:\/\/\S+)/g
@@ -84,7 +86,7 @@ function RichText({ text, highlight }: { text: string; highlight?: string }) {
 }
 
 function ImageCell({ roomId, image, onOpen }: { roomId: string; image: MediaRef; onOpen: () => void }) {
-  const { url, loading, error } = useMediaUrl(roomId, image.mediaId)
+  const { url, loading, error } = useMediaUrl(roomId, image.mediaId, { encryption: image.encryption, mimeType: image.mime })
   if (error) {
     return (
       <div className="grid aspect-[16/10] place-items-center bg-muted text-xs font-bold text-muted-foreground">
@@ -108,7 +110,7 @@ function VideoCard({ roomId, video, onExpand, onDownload }: {
   onExpand: () => void
   onDownload: () => void
 }) {
-  const { url, loading, error } = useMediaUrl(roomId, video.mediaId)
+  const { url, loading, error } = useMediaUrl(roomId, video.mediaId, { encryption: video.encryption, mimeType: video.mime })
   return (
     <div className={styles.videoBox}>
       {url ? (
@@ -131,102 +133,6 @@ function VideoCard({ roomId, video, onExpand, onDownload }: {
           </button>
         </span>
       </div>
-    </div>
-  )
-}
-
-function VoicePlayer({ roomId, voice }: {
-  roomId: string
-  voice: { mediaId: string; mime: string; duration: number; waveform: number[] }
-}) {
-  const { url, loading, error } = useMediaUrl(roomId, voice.mediaId)
-  const audioRef = useRef<HTMLAudioElement | null>(null)
-  const [playing, setPlaying] = useState(false)
-  const [progress, setProgress] = useState(0)
-  const [currentSec, setCurrentSec] = useState(0)
-  const duration = Math.max(1, voice.duration)
-  const bars = voice.waveform.length > 0 ? voice.waveform : Array.from({ length: 28 }, () => 0.35)
-
-  useEffect(() => {
-    const audio = audioRef.current
-    if (!audio) return
-    const onTime = () => {
-      const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration
-      setCurrentSec(audio.currentTime)
-      setProgress(Math.min(1, audio.currentTime / total))
-    }
-    const onEnd = () => {
-      setPlaying(false)
-      setProgress(0)
-      setCurrentSec(0)
-    }
-    const onPause = () => setPlaying(false)
-    const onPlay = () => setPlaying(true)
-    audio.addEventListener('timeupdate', onTime)
-    audio.addEventListener('ended', onEnd)
-    audio.addEventListener('pause', onPause)
-    audio.addEventListener('play', onPlay)
-    return () => {
-      audio.removeEventListener('timeupdate', onTime)
-      audio.removeEventListener('ended', onEnd)
-      audio.removeEventListener('pause', onPause)
-      audio.removeEventListener('play', onPlay)
-    }
-  }, [duration, url])
-
-  function togglePlay() {
-    const audio = audioRef.current
-    if (!audio || !url) return
-    if (playing) audio.pause()
-    else void audio.play().catch(() => setPlaying(false))
-  }
-
-  function seek(ratio: number) {
-    const clamped = Math.max(0, Math.min(1, ratio))
-    setProgress(clamped)
-    const audio = audioRef.current
-    if (audio && url) {
-      const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration
-      audio.currentTime = clamped * total
-    }
-  }
-
-  return (
-    <div className={styles.voice} data-playing={playing}>
-      {url && <audio ref={audioRef} src={url} preload="metadata" />}
-      <button
-        type="button"
-        className={styles.playBtn}
-        onClick={togglePlay}
-        disabled={!url || error}
-        aria-label={playing ? '暂停语音' : '播放语音'}
-      >
-        {playing ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" className="ml-0.5" />}
-      </button>
-      <div
-        className={styles.wave}
-        role="slider"
-        aria-label="语音播放进度"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.round(progress * 100)}
-        onClick={(event) => {
-          const rect = event.currentTarget.getBoundingClientRect()
-          if (rect.width > 0) seek((event.clientX - rect.left) / rect.width)
-        }}
-      >
-        {bars.map((height, index) => (
-          <span
-            key={index}
-            className={styles.bar}
-            data-played={index / bars.length <= progress}
-            style={{ height: `${Math.max(16, Math.min(100, Math.round(height * 100)))}%` }}
-          />
-        ))}
-      </div>
-      <span className="w-10 text-right text-xs font-bold tabular-nums opacity-85">
-        {error ? '失败' : loading ? '…' : playing ? formatDuration(currentSec) : formatDuration(duration)}
-      </span>
     </div>
   )
 }
@@ -257,12 +163,13 @@ export const MessageBubble = memo(function MessageBubble({
   onJump: (seq: string) => void
 }) {
   const {
-    client, identity, active, chatSearch, retryMessage, setReplyTo, setLightbox,
+    identity, active, chatSearch, retryMessage, setReplyTo, setLightbox,
     toggleReaction, votePoll, togglePin, recallMessage,
   } = useChat()
   const [copied, setCopied] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const roomId = active?.conversation_id ?? ''
+  const { download, failed } = useMediaDownload(roomId)
   const isSystemRoom = active?.kind === 'system'
   const readOnlyRoom = isSystemRoom
 
@@ -336,6 +243,7 @@ export const MessageBubble = memo(function MessageBubble({
                   kind: 'image',
                   name: img.name,
                   mime: img.mime,
+                  encryption: img.encryption,
                 })}
               />
             ))}
@@ -361,12 +269,13 @@ export const MessageBubble = memo(function MessageBubble({
               kind: 'video',
               name: video.name,
               mime: video.mime,
+              encryption: video.encryption,
             })}
-            onDownload={() => void downloadMedia(
-              () => client.fetchMedia(identity.generation, roomId, video.mediaId, new AbortController().signal),
-              video.name,
-            )}
+            onDownload={() => void download(video.mediaId, video.name, {
+              encryption: video.encryption, mimeType: video.mime,
+            })}
           />
+          {failed === video.mediaId && <p role="alert" className="px-1 text-xs">视频下载失败，请重试。</p>}
           {msg.text && (
             <div className="px-2 pb-1 pt-2">
               <RichText text={msg.text} highlight={chatSearch.trim()} />
@@ -375,8 +284,21 @@ export const MessageBubble = memo(function MessageBubble({
         </>
       )
     }
+    if (msg.rich?.kind === 'call_record') {
+      const { duration, outcome } = msg.rich.call
+      return (
+        <div className={styles.callRecord}>
+          <span className={styles.callRecordIcon}><Phone size={17} aria-hidden="true" /></span>
+          <span>
+            <strong>语音通话</strong>
+            <small>{outcome === 'completed' ? formatDuration(duration).padStart(5, '0') : CALL_OUTCOME_LABEL[outcome]}</small>
+          </span>
+          {active && <CallButton conversation={active} label="回拨语音通话" />}
+        </div>
+      )
+    }
     if (msg.rich?.kind === 'voice') {
-      return <VoicePlayer roomId={roomId} voice={msg.rich.voice} />
+      return <VoicePlayer roomId={roomId} message={msg} />
     }
     if (msg.rich?.kind === 'file') {
       const file = msg.rich.file
@@ -397,16 +319,16 @@ export const MessageBubble = memo(function MessageBubble({
             </div>
             <button
               type="button"
-              onClick={() => void downloadMedia(
-                () => client.fetchMedia(identity.generation, roomId, file.mediaId, new AbortController().signal),
-                file.name,
-              )}
+              onClick={() => void download(file.mediaId, file.name, {
+                encryption: file.encryption, mimeType: file.mime,
+              })}
               className={`grid size-8 shrink-0 place-items-center rounded-lg transition-colors ${own ? 'bg-white/20 hover:bg-white/30' : 'bg-muted hover:bg-accent'}`}
               aria-label="下载文件"
             >
               <Download size={15} />
             </button>
           </div>
+          {failed === file.mediaId && <p role="alert" className="pt-1 text-xs">文件下载失败，请重试。</p>}
           {msg.text && <div className="mt-2 text-sm"><RichText text={msg.text} highlight={chatSearch.trim()} /></div>}
         </div>
       )
