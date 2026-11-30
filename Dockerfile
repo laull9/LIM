@@ -21,6 +21,7 @@ RUN curl -fsSL "https://github.com/xmake-io/xmake/releases/download/v${XMAKE_VER
     && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install \
     && rm -rf /tmp/xmake /tmp/xmake.run
 ENV XMAKE_ROOT=y
+ENV PATH=/usr/lib/llvm-20/bin:$PATH
 WORKDIR /build/lim
 COPY xmake.lua ./
 COPY apps/ apps/
