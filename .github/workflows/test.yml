@@ -28,7 +28,7 @@ jobs:
         env:
           LIM_PG_BINDIR: /usr/lib/postgresql/16/bin
         run: |
-          xmake f -m ${{ matrix.mode }} --toolchain=clang --bin=/usr/lib/llvm-20/bin --runtimes=c++_shared -o build/xmake
+          xmake f -y -m ${{ matrix.mode }} --toolchain=clang --bin=/usr/lib/llvm-20/bin --runtimes=c++_shared -o build/xmake
           xmake
           xmake test --output-on-failure
 
