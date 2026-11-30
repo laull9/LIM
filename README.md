@@ -9,6 +9,10 @@ LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。�
 | `lim-server` | 独立服务 | JSON-RPC 2.0、二进制 HTTP、长轮询、WebSocket (`lim.v1`)、MLS 目录/投递与 WebRTC 信令 |
 | `lim_frame_test`、`lim_storage_test` | 测试入口 | 拆帧单测与两种真实数据库的共享契约测试 |
 
+## Docker 部署
+
+GHCR 镜像发布后，在仓库根目录运行 `docker compose up -d`，然后打开 [localhost:8080](http://localhost:8080/)。镜像内包含 Web 前端、`lim-server` 和同源反向代理，SQLite 与配置保存在数据卷。部署公网域名、从源码构建和选择镜像版本见 [容器部署](docs/deployment.md)。
+
 ## 构建与测试
 
 需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。构建独立服务还需要 libcurl 7.85+ 和 libfido2 1.14+ 开发包。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。

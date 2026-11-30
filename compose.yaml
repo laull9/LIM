@@ -1,0 +1,13 @@
+services:
+  lim:
+    image: ghcr.io/laull9/lim:${LIM_IMAGE_TAG:-main}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${LIM_PORT:-8080}:8080"
+    environment:
+      LIM_PUBLIC_ORIGIN: "${LIM_PUBLIC_ORIGIN:-http://localhost:${LIM_PORT:-8080}}"
+    volumes:
+      - lim-data:/data
+
+volumes:
+  lim-data:
