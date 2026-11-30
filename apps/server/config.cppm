@@ -56,6 +56,11 @@ struct GithubConfig {
     std::string redirect_uri;
 };
 
+struct PasskeyConfig {
+    std::string origin;
+    std::string rp_id;
+};
+
 struct Config {
     StorageOptions storage;
     Id generation;
@@ -66,6 +71,7 @@ struct Config {
     RateLimits rate_limit;
     RtcConfig rtc;
     std::optional<GithubConfig> github;
+    std::optional<PasskeyConfig> passkey;
 };
 
 struct Principal {
@@ -175,7 +181,7 @@ std::vector<std::string> rtc_urls(const Json& rtc, const char* key, std::string_
 }
 
 // Provider and callback origins come only from the operator. Plain HTTP is local development only.
-bool valid_oauth_origin(std::string_view origin) {
+bool valid_web_origin(std::string_view origin) {
     const bool tls = origin.starts_with("https://");
     if (!tls && !origin.starts_with("http://")) {
         return false;
@@ -193,6 +199,30 @@ bool valid_oauth_origin(std::string_view origin) {
     return !host.empty() && host.find_first_not_of(
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == host.npos &&
         (tls || host == "127.0.0.1" || host == "localhost");
+}
+
+PasskeyConfig passkey_config(std::string origin) {
+    constexpr auto kInvalidOrigin =
+        "passkey_origin must be a canonical HTTPS origin or http://localhost";
+    if (!valid_web_origin(origin)) {
+        throw std::runtime_error(kInvalidOrigin);
+    }
+    const bool tls = origin.starts_with("https://");
+    auto host = std::string_view(origin).substr(tls ? 8 : 7);
+    const auto colon = host.find(':');
+    const auto port = colon == host.npos ? std::string_view{} : host.substr(colon + 1);
+    host = host.substr(0, colon);
+    const auto dot = host.find_last_of('.');
+    const auto last_label = dot == host.npos ? host : host.substr(dot + 1);
+    if (host.size() > 253 || (!tls && host != "localhost") ||
+        host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") != host.npos ||
+        host.starts_with('.') || host.contains("..") || last_label.empty() ||
+        last_label.find_first_not_of("0123456789") == last_label.npos ||
+        (!port.empty() && (port.starts_with('0') || port == (tls ? "443" : "80")))) {
+        throw std::runtime_error(kInvalidOrigin);
+    }
+    std::string rp_id(host);
+    return {std::move(origin), std::move(rp_id)};
 }
 
 RtcConfig rtc_config(const Json& rtc) {
@@ -366,8 +396,8 @@ Config load_config(const std::filesystem::path& path) {
         const auto public_origin = string_field(settings, "public_origin");
         const auto client_id = string_field(settings, "client_id");
         const auto* secret = std::getenv("LIM_GITHUB_CLIENT_SECRET");
-        if (!valid_oauth_origin(origin) || !valid_oauth_origin(public_origin) ||
-            client_id.empty() || client_id.size() > 128 || !secret || !*secret) {
+        if (!valid_web_origin(origin) || !valid_web_origin(public_origin) || client_id.empty() ||
+            client_id.size() > 128 || !secret || !*secret) {
             throw std::runtime_error("invalid github settings or missing LIM_GITHUB_CLIENT_SECRET");
         }
         config.github =
@@ -375,6 +405,10 @@ Config load_config(const std::filesystem::path& path) {
     }
     if (doc.contains("rtc")) {
         config.rtc = rtc_config(doc["rtc"]);
+    }
+    if (doc.contains("passkey_origin")) {
+        config.passkey = passkey_config(string_field(doc, "passkey_origin"));
+        config.allowed_origins.push_back(config.passkey->origin);
     }
     if (!doc.contains("storage")) {
         throw std::runtime_error("missing config storage object");

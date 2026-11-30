@@ -90,9 +90,13 @@ end
 function ensure_state(opts)
     opts = opts or {}
     local port = tonumber(opts.port) or 7400
+    local web_port = tonumber(opts.web_port) or 5173
     local backend = opts.backend or "sqlite"
     if port < 1 or port > 65535 then
         raise("端口必须在 1 到 65535 之间，当前为 " .. tostring(opts.port))
+    end
+    if web_port < 1 or web_port > 65535 or web_port % 1 ~= 0 then
+        raise("Web 端口必须为 1 到 65535 之间的整数。")
     end
     if backend ~= "sqlite" and backend ~= "postgresql" then
         raise("存储后端只能是 sqlite 或 postgresql，当前为 " .. tostring(backend))
@@ -133,9 +137,10 @@ function ensure_state(opts)
   "generation": "%s",
   "storage": %s,
   "operator_token_sha256": "%s",
+  "passkey_origin": "http://localhost:%d",
   "devices": []
 }
-]], port, state.generation, storage, digest))
+]], port, state.generation, storage, digest, web_port))
     return state
 end
 

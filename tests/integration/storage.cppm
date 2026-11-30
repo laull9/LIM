@@ -730,6 +730,10 @@ void verify_system_recovery(const lim::StorageOptions& options) {
     check(before && before->events.size() == 1 &&
           before->events.front().display_name == "Host actor");
     const auto system = before->events.front();
+    const std::string challenge(64, 'a');
+    constexpr std::string_view origin = "https://chat.example.test";
+    check(store->issue_passkey_challenge(challenge, origin, id(4053), 1));
+    check(store->passkey_registration_account(challenge, origin, 2) == id(4053));
     store.reset();
     const auto next_generation = id(4050);
     auto reviewed = alice;
@@ -738,6 +742,8 @@ void verify_system_recovery(const lim::StorageOptions& options) {
     check(lim::recover_store(options, {kGeneration, next_generation, std::span(&reviewed, 1)}));
     auto recovered = lim::open_store(options, next_generation);
     check(recovered);
+    has_error((*recovered)->passkey_registration_account(challenge, origin, 2),
+              lim::Error::LoginTicketExpired);
     lim::Id system_credential = system.sender_device;
     system_credential.bytes.back() = std::byte{3};
     check((*recovered)

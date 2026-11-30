@@ -1,6 +1,6 @@
 # LIM
 
-LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。当前已贯通用户名或邮箱密码登录、可选 GitHub 登录、令牌轮换、自动设备登记、完整通讯录（好友申请、备注/分组/星标、拉黑与隐私策略）、私聊/小群创建、默认 MLS 端到端加密聊天（基于 RFC 9420 `ts-mls@1.6.4` 与客户端 AES-256-GCM 加密附件）与宿主可读 (`host`) 模式、语音消息增强与 WebRTC 1v1 语音通话信令。存储使用 SQLite 文件或 PostgreSQL（Schema v6，支持 v1–v5 自动迁移），双库共享有序事件日志、幂等重试、补齐、恢复代次与保留期契约；`lim-server` 提供 JSON-RPC 2.0、二进制 HTTP、按会话唤醒长轮询、鉴权 WebSocket (`lim.v1`) 与按需 Range 媒体传输。
+LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。当前已贯通通行密钥注册和登录、用户名或邮箱密码登录、可选 GitHub 登录、令牌轮换、自动设备登记、完整通讯录（好友申请、备注/分组/星标、拉黑与隐私策略）、私聊/小群创建、默认 MLS 端到端加密聊天（基于 RFC 9420 `ts-mls@1.6.4` 与客户端 AES-256-GCM 加密附件）与宿主可读 (`host`) 模式、语音消息增强与 WebRTC 1v1 语音通话信令。存储使用 SQLite 文件或 PostgreSQL（Schema v7，支持 v1–v6 自动迁移），双库共享有序事件日志、幂等重试、补齐、恢复代次与保留期契约；`lim-server` 提供 JSON-RPC 2.0、二进制 HTTP、按会话唤醒长轮询、鉴权 WebSocket (`lim.v1`) 与按需 Range 媒体传输。
 
 | xmake 目标 | 模块 | 职责 |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。�
 
 ## 构建与测试
 
-需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。构建独立服务还需要 libcurl 7.85+ 开发包。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。
+需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。构建独立服务还需要 libcurl 7.85+ 和 libfido2 1.14+ 开发包。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。
 
 ```sh
 git submodule update --init inc/ltool
@@ -61,7 +61,7 @@ ASan 和 UBSan 使用独立的 xmake 配置目录和构建目录。这样 Clang 
 
 ```sh
 xmake dev-server   # 终端 1：后端，首次运行会自动构建
-xmake dev-web      # 终端 2：前端 http://127.0.0.1:5173/
+xmake dev-web      # 终端 2：前端 http://localhost:5173/
 ```
 
 只想快速看演示时，一条命令即可（每次都是全新的临时数据库）：
@@ -70,7 +70,11 @@ xmake dev-web      # 终端 2：前端 http://127.0.0.1:5173/
 xmake dev
 ```
 
-打开 [本地客户端](http://127.0.0.1:5173/)，用终端打印的 `alice` / `bob` 与统一密码 `lim-demo-pass` 分别在两个独立浏览器上下文登录。
+打开 [本地客户端](http://localhost:5173/)，用终端打印的 `alice` / `bob` 与统一密码 `lim-demo-pass` 分别在两个独立浏览器上下文登录。
+
+体验通行密钥时打开 [localhost 入口](http://localhost:5173/)，在首屏点「用设备解锁创建账号」。两种本地开发启动方式都默认启用该入口。正式站点通过 `passkey_origin` 指定 HTTPS 源地址。[通行密钥配置](docs/rpc.md#通行密钥)
+
+单独启动前后端时，自定义 Web 端口要给两侧相同的值，例如 `xmake dev-server --web-port=5180` 和 `xmake dev-web --port=5180`。
 
 几个约定：
 

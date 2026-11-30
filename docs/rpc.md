@@ -52,6 +52,19 @@ SQLite 路径以配置文件所在目录为基准。PostgreSQL 改用 `{"backend
 
 公开站点将 `/auth/github/callback` 交给前端 SPA，`/rpc` 和 `/v1/` 转发至同一 LIM 服务。浏览器使用单标签页的随机 `state` 和 PKCE S256，回调后向 `POST /v1/auth/github/exchange` 发送 JSON `{code, verifier}`。服务端通过 GitHub 的授权码交换和用户资料接口确认数字 ID，向浏览器返回五分钟有效的 LIM 一次性票据。GitHub 访问令牌仅用于这次身份查询。已有 LIM 账号从登录设置主动绑定。首次使用 GitHub 创建账号需选择可用的 LIM 用户名。未配置 OAuth App 时，密码与设备令牌登录照常可用。
 
+## 通行密钥
+
+在服务配置顶层设置 `"passkey_origin": "https://chat.example.com"`。浏览器须从这个源地址打开 Web 客户端，域名同时用作 WebAuthn RP ID。开发可用 `http://localhost:5173`。已有通行密钥绑定创建时的域名，迁移站点时需保留原域名供用户登录。
+
+`auth.providers` 在启用后返回 `passkey_origin`。注册和登录使用同一组公共 JSON-RPC 接口，计入账号认证限流。
+
+| 方法 | 参数 | 返回 |
+| --- | --- | --- |
+| `account.passkey.begin` | `operation` 为 `register` 或 `login` | 一次性 Base64URL `challenge` 和站点域名 `rp_id`。注册另返回 `user_id_base64` 和服务端分配的 `username` |
+| `account.passkey.finish` | `operation`、`device_id`、`device_name`、`credential_id_base64`、`client_data_base64`、`authenticator_data_base64`。注册另传 `algorithm`，支持 ES256 和 RS256。登录另传 `signature_base64` 和 `user_id_base64` | 与密码登录相同的账号、设备和访问／刷新令牌 |
+
+后缀 `_base64` 的字段使用标准 Base64。Web 注册使用可发现凭据、要求用户验证，采用 `attestation: "none"`，从浏览器响应读取 authenticator data 和算法。挑战在 180 秒内有效。通过验证后，服务端在同一事务中消费挑战并签发会话。注册同时创建账号和绑定凭据。新设备接收 MLS 消息仍需已登记设备授权。
+
 ## 调用
 
 账号版客户端先调用公共方法完成注册或登录，用返回的 `access_token` 发起其余请求；访问令牌 15 分钟有效，`refresh_token` 30 天有效并在每次续期时轮换。`account.register`、`account.login` 和 `account.refresh` 不需要 Authorization 头。登录参数中的 `device_id` 是客户端持久保存的稳定 UUID；同账号、同设备 ID 重复登录不会生成第二台设备。除 `session.info`、公共账号方法和 `account.logout` 外，业务方法均要求 `generation`。UUID 使用带连字符的小写文本，序号为无前导零的十进制字符串。操作员令牌与静态设备令牌路径保留兼容，但不作为普通用户入口。

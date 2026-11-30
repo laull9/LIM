@@ -271,6 +271,35 @@ CREATE TABLE lim_account_prefs (
 """
 
 
+# Frozen v6 login and read-position tables, before passkeys were added.
+SCHEMA_V6_ADDITIONS = """
+CREATE TABLE lim_login_email (
+    account BLOB PRIMARY KEY NOT NULL REFERENCES lim_account(id),
+    email TEXT NOT NULL UNIQUE
+) @strict@;
+CREATE TABLE lim_github_login (
+    issuer TEXT NOT NULL,
+    subject INTEGER NOT NULL CHECK (subject > 0),
+    handle TEXT NOT NULL,
+    account BLOB UNIQUE NOT NULL REFERENCES lim_account(id),
+    PRIMARY KEY (issuer, subject)
+) @strict@;
+CREATE TABLE lim_login_ticket (
+    digest BLOB PRIMARY KEY NOT NULL CHECK (length(digest) = 32),
+    account BLOB REFERENCES lim_account(id),
+    issuer TEXT NOT NULL, subject INTEGER NOT NULL, handle TEXT NOT NULL,
+    expires INTEGER NOT NULL
+) @strict@;
+CREATE INDEX lim_login_ticket_expiry ON lim_login_ticket(expires);
+CREATE TABLE lim_read_position (
+    account BLOB NOT NULL REFERENCES lim_account(id),
+    conversation BLOB NOT NULL REFERENCES lim_conversation(id),
+    seq INTEGER NOT NULL CHECK (seq >= 0),
+    PRIMARY KEY (account, conversation)
+) @strict@;
+"""
+
+
 def sql_id(value, postgres):
     encoded = value.to_bytes(16, "little").hex()
     return f"decode('{encoded}', 'hex')" if postgres else f"X'{encoded}'"
@@ -307,6 +336,8 @@ def migration_fixture(version, postgres):
             """
     if version >= 5:
         schema += SCHEMA_V5_ADDITIONS
+    if version >= 6:
+        schema += SCHEMA_V6_ADDITIONS
     generation, account, device, credential, room, old_key, current_key = (
         sql_id(value, postgres) for value in (1, 2, 3, 4, 8, 11, 12)
     )
@@ -357,6 +388,12 @@ def migration_fixture(version, postgres):
             """
         if version >= 4:
             data += f"INSERT INTO lim_identity_key VALUES ({account}, {payload}, 8);"
+        if version >= 6:
+            data += f"""
+                INSERT INTO lim_login_email VALUES ({account}, 'migrated@example.test');
+                INSERT INTO lim_github_login VALUES ('https://github.com', 123, 'migrated', {account});
+                INSERT INTO lim_read_position VALUES ({account}, {room}, 2);
+            """
     if postgres:
         return (schema + data).replace("BLOB", "BYTEA").replace("INTEGER", "BIGINT").replace(
             "@strict@", "")
@@ -368,7 +405,14 @@ def migration_queries(version, postgres):
     other = sql_id(17, postgres)
     missing_account = sql_id(18, postgres)
     wrong_size = "decode('00', 'hex')" if postgres else "X'00'"
-    queries = [("SELECT version FROM lim_metadata", "6"),
+    queries = [("SELECT version FROM lim_metadata", "7"),
+               ("SELECT COUNT(*) FROM lim_passkey", "0"),
+               ("SELECT COUNT(*) FROM lim_passkey_challenge", "0"),
+               ("SELECT COUNT(*) FROM lim_login_email WHERE email = 'migrated@example.test'",
+                "1" if version >= 6 else "0"),
+               ("SELECT COUNT(*) FROM lim_github_login WHERE subject = 123",
+                "1" if version >= 6 else "0"),
+               (f"SELECT seq FROM lim_read_position WHERE conversation = {room}", "2"),
                ("SELECT COUNT(*) FROM lim_event", "2"),
                ("SELECT COUNT(*) FROM lim_account", "2" if version >= 3 else "1"),
                ("SELECT COUNT(*) FROM lim_auth_session", "1" if version >= 2 else "0"),
@@ -447,7 +491,7 @@ def run_demo(argv, **kwargs):
 
 
 def verify_sqlite_migrations(test, directory):
-    for version in (1, 2, 3, 4, 5):
+    for version in (1, 2, 3, 4, 5, 6):
         file = directory / f"schema-v{version}.db"
         with closing(sqlite3.connect(file)) as db:
             db.executescript(migration_fixture(version, False))
@@ -494,7 +538,7 @@ def verify_sqlite_migrations(test, directory):
                 except sqlite3.IntegrityError:
                     continue
                 raise AssertionError(f"SQLite v{version} accepted: {query}")
-    print("SQLite v1–v5 → v6 migration, rollback, concurrent open and retained constraints verified",
+    print("SQLite v1–v6 → v7 migration, rollback, concurrent open and retained constraints verified",
           flush=True)
 
 
@@ -520,6 +564,11 @@ def run_sqlite(test, directory, mode):
             with closing(sqlite3.connect(workspace / "server.db")) as source:
                 with closing(sqlite3.connect(workspace / "restored.db")) as restored:
                     source.backup(restored)
+                    restored.executescript("""
+                        DROP TABLE lim_passkey_challenge;
+                        DROP TABLE lim_passkey;
+                        UPDATE lim_metadata SET version = 6;
+                    """)
 
             def block_generation_change(enabled):
                 sql = """
@@ -529,6 +578,8 @@ def run_sqlite(test, directory, mode):
                     END
                 """ if enabled else "DROP TRIGGER block_generation_change"
                 with closing(sqlite3.connect(workspace / "restored.db")) as db, db:
+                    assert db.execute("SELECT version FROM lim_metadata").fetchone() == (6,)
+                    assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'lim_passkey'").fetchall()
                     db.execute(sql)
 
             return None, block_generation_change
@@ -602,7 +653,7 @@ def postgres_sql(env, database, sql, *, check=True):
 
 
 def verify_postgres_migrations(test, env, execute):
-    for version in (1, 2, 3, 4, 5):
+    for version in (1, 2, 3, 4, 5, 6):
         database = f"lim_v{version}"
         execute(f"CREATE DATABASE {database} OWNER lim_app", "lim_fixture", "postgres")
         execute(migration_fixture(version, True), database=database)
@@ -638,7 +689,7 @@ def verify_postgres_migrations(test, env, execute):
         for query in forbidden:
             rejected = postgres_sql(env, database, query, check=False)
             assert rejected.returncode != 0 and "ERROR:" in rejected.stderr, query
-    print("PostgreSQL v1–v5 → v6 migration, rollback, concurrent open and retained constraints verified",
+    print("PostgreSQL v1–v6 → v7 migration, rollback, concurrent open and retained constraints verified",
           flush=True)
 
 
@@ -730,6 +781,8 @@ def run_postgres(test, directory, mode):
                 execute("CREATE DATABASE lim_restored OWNER lim_app", "lim_fixture", "postgres")
                 run(["pg_restore", "--exit-on-error", "--no-owner", "-U", "lim_app",
                      "-d", "lim_restored", archive], env=env)
+                execute("DROP TABLE lim_passkey_challenge; DROP TABLE lim_passkey; "
+                        "UPDATE lim_metadata SET version = 6", database="lim_restored")
 
                 def block_generation_change(enabled):
                     sql = """
@@ -741,6 +794,8 @@ def run_postgres(test, directory, mode):
                         CREATE TRIGGER block_generation_change BEFORE UPDATE OF generation ON lim_metadata
                         FOR EACH ROW EXECUTE FUNCTION block_generation_change();
                     """ if enabled else "DROP FUNCTION block_generation_change() CASCADE"
+                    assert postgres_sql(env, "lim_restored", "SELECT version FROM lim_metadata").stdout.strip() == "6"
+                    assert postgres_sql(env, "lim_restored", "SELECT to_regclass('lim_passkey')").stdout.strip() == ""
                     execute(sql, database="lim_restored")
 
                 return "dbname=lim_restored user=lim_app", block_generation_change

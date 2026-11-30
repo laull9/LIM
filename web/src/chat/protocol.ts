@@ -398,16 +398,37 @@ function publicRpc<T>(method: string, params: object, schema: z.ZodType<T>, sign
 }
 
 const loginProof = z.object({ ticket: token, username: z.string(), handle: z.string() })
-const providerSettings = z.object({ email: z.boolean(), github: z.object({
+const providerSettings = z.object({ email: z.boolean(), passkey_origin: z.url().optional(), github: z.object({
   authorize_url: z.url(), client_id: z.string(), redirect_uri: z.url(),
 }).optional() })
 const loginMethods = z.object({ email: z.string(), has_password: z.boolean(), github_handle: z.string() })
 export type Providers = z.infer<typeof providerSettings>
 export type LoginProof = z.infer<typeof loginProof>
 export type LoginMethods = z.infer<typeof loginMethods>
+export type PasskeyOperation = 'register' | 'login'
+
+const passkeyOptions = z.object({
+  challenge: z.string().regex(/^[0-9a-f]{64}$/), rp_id: z.string().min(1),
+  user_id_base64: z.base64().optional(), username: z.string().optional(),
+})
 
 export function providers(signal: AbortSignal) {
   return publicRpc('auth.providers', {}, providerSettings, signal)
+}
+
+export function beginPasskey(operation: PasskeyOperation, signal: AbortSignal) {
+  return publicRpc('account.passkey.begin', { operation }, passkeyOptions, signal)
+}
+
+export function finishPasskey(params: {
+  operation: PasskeyOperation
+  device_id: string
+  device_name: string
+  credential_id_base64: string
+  client_data_base64: string
+  authenticator_data_base64: string
+} & ({ algorithm: number } | { user_id_base64: string; signature_base64: string }), signal: AbortSignal) {
+  return publicRpc('account.passkey.finish', params, authResult, signal)
 }
 
 export function provePassword(username: string, password: string, signal: AbortSignal) {

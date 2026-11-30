@@ -1,5 +1,5 @@
 import {
-  ArrowRight, Cable, Download, Eye, EyeOff, Loader2, LogIn, Monitor, Radio,
+  ArrowRight, Cable, Download, Eye, EyeOff, Fingerprint, Loader2, LogIn, Monitor,
   TriangleAlert, X,
 } from 'lucide-react'
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
@@ -30,7 +30,8 @@ import {
   rotateAuth, saveAuth, validEmail,
 } from './chat/auth'
 import { LimClient, LimError, explain, providers, sessionEnded, utf8Length, uuid } from './chat/protocol'
-import type { Account, AuthResult, Device, Identity, Providers } from './chat/protocol'
+import type { Account, AuthResult, Device, Identity, PasskeyOperation, Providers } from './chat/protocol'
+import { canUsePasskey, connectPasskey } from './chat/passkey'
 import { clearCachedChats } from './chat/storage'
 import styles from './App.module.css'
 
@@ -41,7 +42,6 @@ interface Session {
   kind: 'account' | 'device'
 }
 
-type EntryMode = 'login' | 'register' | 'device'
 const CLEAR_DEVICE_KEY = 'lim.pending-device-cleanup'
 type CacheOwner = Pick<Identity, 'account' | 'device'>
 const cacheLock = (device: string) => `lim-device-cache/${device}`
@@ -62,95 +62,74 @@ function Connect({ issue, enterAccount, enterDevice }: {
   enterAccount: (auth: AuthResult) => void
   enterDevice: (token: string, identity: Identity) => void
 }) {
-  const [mode, setMode] = useState<EntryMode>('login')
-  const [username, setUsername] = useState('')
-  const [email, setEmail] = useState('')
-  const [emailAvailable, setEmailAvailable] = useState<boolean>()
-  const [github, setGithub] = useState<Providers['github']>()
+  const [available, setAvailable] = useState<Providers>()
+  const [usernameOnly, setUsernameOnly] = useState(false)
   const [discoveryFailed, setDiscoveryFailed] = useState(false)
   const [discoveryTry, setDiscoveryTry] = useState(0)
+  const [panel, setPanel] = useState<PasskeyOperation | 'device'>()
+  const [error, setError] = useState('')
+  const [pending, setPending] = useState<PasskeyOperation | 'github'>()
+  const request = useRef<AbortController | null>(null)
+
   useEffect(() => {
     const controller = new AbortController()
     void providers(controller.signal).then((result) => {
-      if (!controller.signal.aborted) { setGithub(result.github); setEmailAvailable(result.email); setDiscoveryFailed(false) }
+      if (controller.signal.aborted) return
+      setAvailable(result)
+      setUsernameOnly(!result.email)
+      setDiscoveryFailed(false)
     }).catch((caught: unknown) => {
       if (controller.signal.aborted) return
       const legacy = caught instanceof LimError && caught.kind === 'unsupported_rpc'
-      if (legacy) setEmailAvailable(false)
+      setUsernameOnly(legacy)
       setDiscoveryFailed(!legacy)
     })
     return () => controller.abort()
   }, [discoveryTry])
-  const [password, setPassword] = useState('')
-  const [displayName, setDisplayName] = useState('')
-  const [token, setToken] = useState('')
-  const [visible, setVisible] = useState(false)
-  const [error, setError] = useState('')
-  const [invalidField, setInvalidField] = useState('')
-  const [busy, setBusy] = useState(false)
-  const request = useRef<AbortController | null>(null)
-  const loginLabel = emailAvailable === false ? '用户名' : '用户名或邮箱'
-
   useEffect(() => () => request.current?.abort(), [])
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (busy) return
-    const form = event.currentTarget
-    function invalid(field: string, message: string) {
-      setInvalidField(field)
-      setError(message)
-      form.querySelector<HTMLInputElement>(`#${field}`)?.focus()
-    }
-    request.current?.abort()
+  const passkeyOrigin = available?.passkey_origin === window.location.origin
+  const passkeyLogin = passkeyOrigin && canUsePasskey('login')
+  const passkeySignup = passkeyOrigin && canUsePasskey('register')
+
+  function openPanel(purpose: PasskeyOperation | 'device') {
+    setError('')
+    setPanel(purpose)
+  }
+
+  async function submitPasskey(operation: PasskeyOperation) {
+    if (pending || request.current) return
     const controller = new AbortController()
     request.current = controller
-    setBusy(true)
+    setPending(operation)
     setError('')
-    setInvalidField('')
     try {
-      if (mode === 'device') {
-        const value = token.trim()
-        if (!/^[0-9a-f]{64}$/.test(value)) {
-          invalid('token', '请输入 64 位小写十六进制设备令牌。')
-          return
-        }
-        const client = new LimClient(value)
-        const identity = await client.identify(controller.signal)
-        if (!controller.signal.aborted) enterDevice(value, identity)
-        return
-      }
-      const name = username.trim()
-      if (mode === 'login' && name.includes('@') && emailAvailable === false) {
-        invalid('username', '此服务使用用户名登录，请填写你的 LIM 用户名。')
-        return
-      }
-      if (mode === 'login' && name.includes('@') ? !validEmail(name) : !/^[A-Za-z0-9_]{3,24}$/.test(name)) {
-        invalid('username', mode === 'login' ? `请填写有效的${loginLabel}。` : '用户名需要 3–24 个英文字母、数字或下划线。')
-        return
-      }
-      if (mode === 'register' && email.trim() && !validEmail(email.trim())) {
-        invalid('register-email', '请填写完整的邮箱地址，或留空。')
-        return
-      }
-      const encoder = new TextEncoder()
-      const passwordBytes = encoder.encode(password).length
-      if (passwordBytes < 8 || passwordBytes > 128) {
-        invalid('password', '密码需要 8–128 个 UTF-8 字节，一个汉字通常占 3 个字节。')
-        return
-      }
-      const display = mode === 'register' ? displayName.trim() || name : undefined
-      if (display && encoder.encode(display).length > 48) {
-        invalid('display-name', '昵称最多 48 个 UTF-8 字节，约 16 个汉字。')
-        return
-      }
-      const auth = await connectAccount(name, password, display, controller.signal, mode === 'register' && emailAvailable ? email.trim() : undefined)
+      const auth = await connectPasskey(operation, controller.signal)
       if (!controller.signal.aborted) enterAccount(auth)
     } catch (caught) {
-      if (!controller.signal.aborted) setError(mode === 'login' && caught instanceof LimError && caught.kind === 'unauthenticated'
-        ? `登录失败，请核对密码和${loginLabel}。` : explain(caught))
+      if (controller.signal.aborted) return
+      if (caught instanceof DOMException && caught.name === 'NotAllowedError') {
+        setError('设备验证未完成。可以重试，或使用密码。')
+      } else if (caught instanceof LimError && caught.kind === 'unauthenticated') {
+        setError('无法验证这把通行密钥。请重试，或使用密码。')
+      } else {
+        setError(explain(caught))
+      }
     } finally {
-      if (!controller.signal.aborted) setBusy(false)
+      request.current = null
+      if (!controller.signal.aborted) setPending(undefined)
+    }
+  }
+
+  async function submitGithub() {
+    if (!available?.github || pending) return
+    setPending('github')
+    setError('')
+    try {
+      await startGithub(available.github)
+    } catch (caught) {
+      setError(explain(caught))
+      setPending(undefined)
     }
   }
 
@@ -177,115 +156,243 @@ function Connect({ issue, enterAccount, enterDevice }: {
         <WaveStack className={styles.waves} />
       </section>
 
-      <section className={styles.entryContent} aria-labelledby="connect-title">
-        <form className={styles.login} onSubmit={submit} noValidate>
-          <div className={styles.loginIcon}>
-            {mode === 'device' ? <Radio size={24} aria-hidden="true" /> : <LogIn size={24} aria-hidden="true" />}
+      <div className={styles.entryContent}>
+        <section className={styles.login} aria-labelledby="connect-title">
+          <header className={styles.entryHeading}>
+            <div className={styles.loginIcon}>
+              <LogIn size={24} aria-hidden="true" />
+            </div>
+            <h2 id="connect-title">登录 LIM</h2>
+            <div className={styles.entryFeedback}>
+              {pending && pending !== 'github' && <span role="status" className="sr-only">请在系统窗口确认设备解锁</span>}
+              {error || issue ? <EntryError>{error || issue}</EntryError>
+                : <p className={styles.entryHint}>{passkeyLogin ? '用指纹、人脸或设备 PIN 确认。' : '登录或创建账号，开始聊天。'}</p>}
+            </div>
+          </header>
+
+          <div className={styles.entryActions}>
+            <Button type="button" size="lg" disabled={Boolean(pending)} className="justify-between"
+              onClick={() => passkeyLogin ? void submitPasskey('login') : openPanel('login')}>
+              {pending === 'login' ? <>等待设备确认… <Loader2 aria-hidden="true" className="animate-spin" /></>
+                : passkeyLogin ? <>用设备解锁登录 <Fingerprint aria-hidden="true" /></>
+                  : <>用密码登录 <ArrowRight aria-hidden="true" /></>}
+            </Button>
+            <Button type="button" size="lg" variant="outline" disabled={Boolean(pending)} className="justify-between"
+              onClick={() => passkeySignup ? void submitPasskey('register') : openPanel('register')}>
+              {pending === 'register' ? <>等待设备确认… <Loader2 aria-hidden="true" className="animate-spin" /></>
+                : <>{passkeySignup ? '用设备解锁创建账号' : '用密码创建账号'} <ArrowRight aria-hidden="true" /></>}
+            </Button>
           </div>
-          <h2 id="connect-title">{mode === 'device' ? '连接受控设备' : mode === 'register' ? '创建账号' : '登录账号'}</h2>
-          <p>
-            {mode === 'device'
-              ? '输入管理员为这台设备分配的令牌。'
-              : mode === 'register' ? (emailAvailable ? '朋友可以用用户名找到你。登录邮箱仅自己可见。' : '朋友可以用用户名找到你。')
-                : `用${loginLabel}登录，继续上次的会话。`}
-          </p>
 
-          {mode !== 'device' && <div className="mt-1 grid grid-cols-2 gap-1 rounded-xl bg-muted p-1" role="tablist" aria-label="登录方式">
-            {([['login', '登录'], ['register', '注册']] as const).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                disabled={busy}
-                aria-selected={mode === key}
-                className={`rounded-lg px-2 py-1.5 text-xs font-bold transition-colors ${mode === key ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}
-                onClick={() => { setMode(key); setError(''); setVisible(false) }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>}
+          <div className={styles.entryAlternatives}>
+            {passkeyLogin && <Button type="button" variant="link" size="sm" disabled={Boolean(pending)}
+              onClick={() => openPanel('login')}>用密码登录</Button>}
+            {passkeySignup && <Button type="button" variant="link" size="sm" disabled={Boolean(pending)}
+              onClick={() => openPanel('register')}>用密码创建账号</Button>}
+            {available?.github && <Button type="button" variant="link" size="sm" disabled={Boolean(pending)}
+              onClick={() => void submitGithub()}>使用 GitHub 登录</Button>}
+            {discoveryFailed && <Button type="button" variant="link" size="sm" disabled={Boolean(pending)}
+              onClick={() => setDiscoveryTry((old) => old + 1)}>重试加载登录方式</Button>}
+          </div>
 
-          {mode !== 'device' ? (
-            <>
-              <label htmlFor="username">{mode === 'register' ? '用户名' : loginLabel}</label>
-              <Input id="username" autoComplete="username" autoCapitalize="off" spellCheck={false}
-                placeholder={mode === 'register' ? '3–24 位字母、数字或下划线' : `输入${loginLabel}`} value={username}
-                aria-invalid={Boolean(error) && invalidField === 'username'}
-                aria-describedby={error && invalidField === 'username' ? 'connect-error' : undefined}
-                onChange={(event) => { setUsername(event.target.value); setError('') }} />
-              {mode === 'register' && (
-                <>
-                  {emailAvailable && <>
-                  <label htmlFor="register-email">登录邮箱（选填）</label>
-                  <Input id="register-email" type="email" autoComplete="email" placeholder="name@example.com" value={email}
-                    aria-invalid={invalidField === 'register-email' && Boolean(error)}
-                    aria-describedby={error && invalidField === 'register-email' ? 'connect-error' : undefined}
-                    onChange={(event) => { setEmail(event.target.value); setError('') }} />
-                  </>}
-                  <label htmlFor="display-name">昵称</label>
-                  <Input id="display-name" autoComplete="nickname" placeholder="选填，留空使用用户名"
-                    aria-invalid={Boolean(error) && invalidField === 'display-name'}
-                    aria-describedby={error && invalidField === 'display-name' ? 'connect-error' : undefined}
-                    value={displayName} onChange={(event) => { setDisplayName(event.target.value); setError('') }} />
-                </>
-              )}
-              <label htmlFor="password">密码</label>
-              <div className={styles.token}>
-                <Input id="password" autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                  placeholder={mode === 'register' ? '8–128 个 UTF-8 字节' : '输入密码'} type={visible ? 'text' : 'password'} value={password}
-                  aria-invalid={Boolean(error) && invalidField === 'password'}
-                  aria-describedby={error && invalidField === 'password' ? 'connect-error' : undefined}
-                  onChange={(event) => { setPassword(event.target.value); setError('') }} />
-                <Button type="button" variant="ghost" size="icon"
-                  aria-label={visible ? '隐藏密码' : '显示密码'} aria-pressed={visible}
-                  onClick={() => setVisible(!visible)}>
-                  {visible ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
-                </Button>
-              </div>
-            </>
-          ) : (
-            <>
-              <label htmlFor="token">设备令牌</label>
-              <div className={styles.token}>
-                <Input id="token" autoComplete="off" autoCapitalize="off" spellCheck={false}
-                  placeholder="粘贴 64 位设备令牌" type={visible ? 'text' : 'password'} value={token}
-                  aria-invalid={Boolean(error) && invalidField === 'token'}
-                  aria-describedby={error && invalidField === 'token' ? 'connect-error' : undefined}
-                  onChange={(event) => { setToken(event.target.value); setError('') }} />
-                <Button type="button" variant="ghost" size="icon"
-                  aria-label={visible ? '隐藏令牌' : '显示令牌'} aria-pressed={visible}
-                  onClick={() => setVisible(!visible)}>
-                  {visible ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
-                </Button>
-              </div>
-            </>
-          )}
+          <footer className={styles.entryFooter}>
+            <Button type="button" variant="ghost" size="sm" disabled={Boolean(pending)}
+              onClick={() => openPanel('device')}>连接受控设备</Button>
+          </footer>
+        </section>
+      </div>
 
-          {(error || issue) && (
-            <p role="alert" id="connect-error" className={styles.error}>
-              <TriangleAlert size={14} aria-hidden="true" /> {error || issue}
-            </p>
-          )}
-
-          <Button type="submit" size="lg" disabled={busy} className="mt-1 w-full justify-between">
-            {busy ? <><Loader2 className="animate-spin" /> 正在连接…</> : <>{mode === 'register' ? '创建并进入' : '进入会话'} <ArrowRight /></>}
-          </Button>
-
-          {github && mode !== 'device' && <Button type="button" variant="secondary" disabled={busy}
-            onClick={() => { setBusy(true); setError(''); void startGithub(github).catch((caught: unknown) => {
-              setBusy(false); setError(explain(caught))
-            }) }}>使用 GitHub 登录</Button>}
-          {discoveryFailed && mode !== 'device' && <button type="button" className="text-xs text-muted-foreground underline"
-            onClick={() => setDiscoveryTry((old) => old + 1)}>其他登录方式未加载，重试</button>}
-          <button type="button" disabled={busy} className="justify-self-start text-xs font-semibold text-muted-foreground underline"
-            onClick={() => { setMode(mode === 'device' ? 'login' : 'device'); setVisible(false); setError('') }}>
-            {mode === 'device' ? '返回账号登录' : '使用设备令牌'}
-          </button>
-        </form>
-      </section>
+      {panel === 'device' ? <ManagedDeviceEntry enter={enterDevice} close={() => setPanel(undefined)} />
+        : panel && <PasswordEntry mode={panel} usernameOnly={usernameOnly} emailAvailable={Boolean(available?.email)}
+          enter={enterAccount} close={() => setPanel(undefined)} />}
     </main>
   )
+}
+
+function EntryError({ id, children }: { id?: string; children: ReactNode }) {
+  return <p role="alert" id={id} className={styles.entryError}>
+    <TriangleAlert size={14} aria-hidden="true" /> <span>{children}</span>
+  </p>
+}
+
+function PasswordEntry({ mode, usernameOnly, emailAvailable, enter, close }: {
+  mode: PasskeyOperation
+  usernameOnly: boolean
+  emailAvailable: boolean
+  enter: (auth: AuthResult) => void
+  close: () => void
+}) {
+  const [visible, setVisible] = useState(false)
+  const [error, setError] = useState('')
+  const [invalidField, setInvalidField] = useState('')
+  const [busy, setBusy] = useState(false)
+  const request = useRef<AbortController | null>(null)
+  const registration = mode === 'register'
+  const loginLabel = usernameOnly ? '用户名' : '用户名或邮箱'
+
+  useEffect(() => () => request.current?.abort(), [])
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (request.current) return
+    const form = event.currentTarget
+    const fields = new FormData(form)
+    const value = (key: string) => String(fields.get(key) ?? '')
+    const name = value('username').trim()
+    const email = value('email').trim()
+    const password = value('password')
+    const display = registration ? value('display-name').trim() || name : undefined
+    function invalid(field: string, message: string) {
+      setInvalidField(field)
+      setError(message)
+      form.querySelector<HTMLInputElement>(`#${field}`)?.focus()
+    }
+    if (!registration && name.includes('@') && usernameOnly) {
+      invalid('username', '此服务使用用户名登录，请填写你的 LIM 用户名。')
+      return
+    }
+    if (!registration && name.includes('@') ? !validEmail(name) : !/^[A-Za-z0-9_]{3,24}$/.test(name)) {
+      invalid('username', registration ? '用户名需要 3–24 个英文字母、数字或下划线。' : `请填写有效的${loginLabel}。`)
+      return
+    }
+    if (registration && email && !validEmail(email)) {
+      invalid('register-email', '请填写完整的邮箱地址，或留空。')
+      return
+    }
+    const passwordBytes = utf8Length(password)
+    if (passwordBytes < 8 || passwordBytes > 128) {
+      invalid('password', '密码需要 8–128 个 UTF-8 字节，一个汉字通常占 3 个字节。')
+      return
+    }
+    if (display && utf8Length(display) > 48) {
+      invalid('display-name', '昵称最多 48 个 UTF-8 字节，约 16 个汉字。')
+      return
+    }
+    const controller = new AbortController()
+    request.current = controller
+    setBusy(true)
+    setError('')
+    setInvalidField('')
+    try {
+      const auth = await connectAccount(name, password, display, controller.signal, email || undefined)
+      if (!controller.signal.aborted) enter(auth)
+    } catch (caught) {
+      if (!controller.signal.aborted) setError(!registration && caught instanceof LimError && caught.kind === 'unauthenticated'
+        ? `登录失败，请核对密码和${loginLabel}。` : explain(caught))
+    } finally {
+      request.current = null
+      if (!controller.signal.aborted) setBusy(false)
+    }
+  }
+
+  function fieldError(field: string) {
+    const invalid = Boolean(error) && invalidField === field
+    return { 'aria-invalid': invalid, 'aria-describedby': invalid ? 'password-entry-error' : undefined }
+  }
+
+  return <Panel title={registration ? '用密码创建账号' : '用密码登录'} close={close}>
+    <form className={styles.entryForm} onSubmit={submit} onChange={() => setError('')} noValidate>
+      <label htmlFor="username">{registration ? '用户名' : loginLabel}</label>
+      <Input id="username" name="username" autoComplete="username" autoCapitalize="off" spellCheck={false}
+        placeholder={registration ? '3–24 位字母、数字或下划线' : `输入${loginLabel}`} {...fieldError('username')} />
+      {registration && <>
+        {emailAvailable && <>
+          <label htmlFor="register-email">登录邮箱（选填）</label>
+          <Input id="register-email" name="email" type="email" autoComplete="email" placeholder="name@example.com"
+            {...fieldError('register-email')} />
+        </>}
+        <label htmlFor="display-name">昵称</label>
+        <Input id="display-name" name="display-name" autoComplete="nickname" placeholder="选填，留空使用用户名"
+          {...fieldError('display-name')} />
+      </>}
+      <label htmlFor="password">密码</label>
+      <div className={styles.token}>
+        <Input id="password" name="password" autoComplete={registration ? 'new-password' : 'current-password'}
+          placeholder={registration ? '8–128 个 UTF-8 字节' : '输入密码'} type={visible ? 'text' : 'password'}
+          {...fieldError('password')} />
+        <Button type="button" variant="ghost" size="icon" aria-label={visible ? '隐藏密码' : '显示密码'}
+          aria-pressed={visible} onClick={() => setVisible(!visible)}>
+          {visible ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+        </Button>
+      </div>
+      {error && <EntryError id="password-entry-error">{error}</EntryError>}
+      <Button type="submit" size="lg" disabled={busy} className="mt-1 w-full justify-between">
+        {busy ? <>正在连接… <Loader2 aria-hidden="true" className="animate-spin" /></>
+          : <>{registration ? '创建并进入' : '进入会话'} <ArrowRight aria-hidden="true" /></>}
+      </Button>
+    </form>
+  </Panel>
+}
+
+function ManagedDeviceEntry({ enter, close }: {
+  enter: (token: string, identity: Identity) => void
+  close: () => void
+}) {
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [showPaste, setShowPaste] = useState(false)
+  const request = useRef<AbortController | null>(null)
+  const pasteField = useRef<HTMLInputElement>(null)
+
+  useEffect(() => () => request.current?.abort(), [])
+  useEffect(() => { if (showPaste) pasteField.current?.focus() }, [showPaste])
+
+  async function connect(readToken: () => Promise<string>) {
+    if (request.current) return
+    const controller = new AbortController()
+    request.current = controller
+    setBusy(true)
+    setError('')
+    try {
+      let token
+      try {
+        token = (await readToken()).trim()
+      } catch {
+        if (!controller.signal.aborted) {
+          setShowPaste(true)
+          setError('浏览器无法读取剪贴板，请在下方粘贴令牌。')
+        }
+        return
+      }
+      if (controller.signal.aborted) return
+      if (!/^[0-9a-f]{64}$/.test(token)) {
+        setShowPaste(true)
+        setError('请复制管理员发给你的 64 位令牌后重试。')
+        return
+      }
+      const identity = await new LimClient(token).identify(controller.signal)
+      if (!controller.signal.aborted) enter(token, identity)
+    } catch (caught) {
+      if (!controller.signal.aborted) setError(explain(caught))
+    } finally {
+      request.current = null
+      if (!controller.signal.aborted) setBusy(false)
+    }
+  }
+
+  return <Panel title="连接受控设备" close={close}>
+    <div className={styles.entryForm} onPaste={(event) => {
+      event.preventDefault()
+      const text = event.clipboardData.getData('text/plain')
+      void connect(async () => text)
+    }}>
+      <p className="text-sm text-muted-foreground">复制管理员发给你的令牌，粘贴后自动连接。</p>
+      <Button type="button" size="lg" disabled={busy} className="justify-between"
+        onClick={() => void connect(() => navigator.clipboard.readText())}>
+        {busy ? <>正在连接… <Loader2 aria-hidden="true" className="animate-spin" /></>
+          : <>从剪贴板连接 <ArrowRight aria-hidden="true" /></>}
+      </Button>
+      {showPaste && <>
+        <label htmlFor="managed-token">粘贴管理员令牌</label>
+        <Input ref={pasteField} id="managed-token" type="password" autoComplete="off" spellCheck={false}
+          value="" onChange={(event) => {
+            const text = event.target.value
+            if (text.trim().length >= 64) void connect(async () => text)
+          }} aria-describedby={error ? 'managed-entry-error' : undefined} />
+      </>}
+      {error && <EntryError id="managed-entry-error">{error}</EntryError>}
+    </div>
+  </Panel>
 }
 
 /* ───────────────── 账号工作区弹层 ───────────────── */

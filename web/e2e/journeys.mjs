@@ -46,6 +46,7 @@ async function until(description, read) {
 
 async function login(page, identifier) {
   await page.goto(origin)
+  await button(page, '用密码登录').click()
   await page.getByLabel('用户名或邮箱', { exact: true }).fill(identifier)
   await page.getByLabel('密码', { exact: true }).fill(password)
   await button(page, '进入会话').click()
@@ -95,7 +96,7 @@ async function verifyVoiceDecoder(page) {
   assert.match(await page.evaluate(() => window.testVoiceMime), /^audio\/(ogg|webm)/i)
 }
 
-async function verifyEnrollment(browser, primary, issues) {
+async function verifyEnrollment(browser, primary, issues, signInNewDevice = (page) => login(page, 'reader@example.test')) {
   await button(primary, '私聊').click()
   await pick(primary, 'bob')
   await button(dialog(primary), '开始私聊').click()
@@ -103,7 +104,7 @@ async function verifyEnrollment(browser, primary, issues) {
   const url = primary.url()
   const device = await browser.newPage()
   observePage(device, issues)
-  await login(device, 'reader@example.test')
+  await signInNewDevice(device)
   await button(device, '授权本机接收加密消息').click()
   await button(device, '生成申请码').click()
   const code = await device.getByLabel('设备手动码').innerText()
@@ -139,6 +140,7 @@ async function verifyEnrollment(browser, primary, issues) {
   await device.getByLabel('2. 填入登记设备签发的授权码').fill(await primary.getByLabel('设备手动码').innerText())
   await button(device, '导入授权码').click()
   await device.getByText('本机已获授权', { exact: true }).waitFor()
+  await device.getByRole('status').getByText(/授权已导入/).waitFor()
   await button(primary, '同步会话授权').click()
   await primary.getByText(/已发出加入邀请/).waitFor()
   await button(dialog(primary), '关闭').click()
@@ -148,6 +150,116 @@ async function verifyEnrollment(browser, primary, issues) {
   await button(primary, '发送').click()
   await device.locator('[data-read-seq]').getByText(message, { exact: true }).waitFor()
   await device.close()
+}
+
+async function virtualAuthenticator(page) {
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send('WebAuthn.enable')
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+    options: {
+      protocol: 'ctap2', transport: 'internal', hasResidentKey: true,
+      hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
+    },
+  })
+  return { cdp, authenticatorId }
+}
+
+async function verifyPasskey(browser, issues) {
+  const url = new URL(origin)
+  url.hostname = 'localhost'
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  observePage(page, issues)
+  await page.addInitScript(() => {
+    const create = navigator.credentials.create.bind(navigator.credentials)
+    let cancel = true
+    navigator.credentials.create = (options) => {
+      if (cancel) {
+        cancel = false
+        return Promise.reject(new DOMException('Canceled', 'NotAllowedError'))
+      }
+      return create(options)
+    }
+    let allowClipboard = true
+    navigator.clipboard.readText = async () => {
+      if (!allowClipboard) throw new DOMException('Permission denied', 'NotAllowedError')
+      allowClipboard = false
+      return 'f'.repeat(64)
+    }
+  })
+  const { cdp, authenticatorId } = await virtualAuthenticator(page)
+  await page.goto(url.href)
+  const signup = button(page, '用设备解锁创建账号')
+  await signup.waitFor()
+  const card = page.locator('[aria-labelledby="connect-title"]')
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport)
+    const bounds = await card.boundingBox()
+    for (const title of ['用密码登录', '用密码创建账号', '连接受控设备']) {
+      const trigger = button(page, title)
+      await trigger.click()
+      const panel = page.getByRole('dialog', { name: title })
+      await panel.waitFor()
+      assert.deepEqual(await card.boundingBox(), bounds)
+      await button(panel, '关闭').click()
+      await panel.waitFor({ state: 'hidden' })
+      assert.deepEqual(await card.boundingBox(), bounds)
+    }
+  }
+  await button(page, '连接受控设备').click()
+  const devicePanel = page.getByRole('dialog', { name: '连接受控设备' })
+  const identify = () => page.waitForRequest((request) => request.url().endsWith('/rpc')
+    && request.postDataJSON()?.method === 'session.info')
+  const readAttempt = identify()
+  await button(devicePanel, '从剪贴板连接').click()
+  assert.equal((await readAttempt).headers().authorization, 'Bearer ' + 'f'.repeat(64))
+  await devicePanel.getByRole('alert').waitFor()
+  await button(devicePanel, '从剪贴板连接').click()
+  await devicePanel.getByRole('alert').getByText(/浏览器无法读取剪贴板/).waitFor()
+  const pasteAttempt = identify()
+  await devicePanel.getByLabel('粘贴管理员令牌').evaluate((field) => {
+    const clipboardData = new DataTransfer()
+    clipboardData.setData('text/plain', 'f'.repeat(64))
+    field.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+  })
+  assert.equal((await pasteAttempt).headers().authorization, 'Bearer ' + 'f'.repeat(64))
+  await devicePanel.getByRole('alert').waitFor()
+  await button(devicePanel, '关闭').click()
+
+  const bounds = await card.boundingBox()
+  await signup.click()
+  await page.getByRole('alert').getByText(/设备验证未完成/).waitFor()
+  assert.deepEqual(await card.boundingBox(), bounds)
+  for (const label of ['用户名', '登录邮箱（选填）', '密码']) {
+    assert.equal(await page.getByLabel(label, { exact: true }).count(), 0)
+  }
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await signup.click()
+  await page.getByRole('link', { name: /我的笔记/ }).waitFor()
+  const registered = await auth(page)
+  assert.match(registered.username, /^lim_[0-9a-f]{20}$/)
+
+  async function passkeyLogin(device) {
+    await button(device, '用设备解锁登录').click()
+    await device.getByRole('link', { name: /我的笔记/ }).waitFor()
+    const identity = await auth(device)
+    assert.equal(identity.account, registered.account)
+    return identity
+  }
+  await accountMenu(page, '退出登录')
+  assert.equal((await passkeyLogin(page)).device, registered.device)
+
+  const { credentials } = await cdp.send('WebAuthn.getCredentials', { authenticatorId })
+  assert.equal(credentials.length, 1)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await verifyEnrollment(browser, page, issues, async (device) => {
+    const authenticator = await virtualAuthenticator(device)
+    await authenticator.cdp.send('WebAuthn.addCredential', {
+      authenticatorId: authenticator.authenticatorId, credential: credentials[0],
+    })
+    await device.goto(url.href)
+    assert.notEqual((await passkeyLogin(device)).device, registered.device)
+  })
+  await page.close()
 }
 
 const browser = await chromium.launch({
@@ -166,6 +278,7 @@ try {
       : route.continue()
   })
   await desktop.goto(origin)
+  await button(desktop, '用密码登录').click()
   await desktop.getByLabel('用户名', { exact: true }).fill('reader@example.test')
   await desktop.getByLabel('密码', { exact: true }).fill(password)
   await button(desktop, '进入会话').click()
@@ -173,7 +286,7 @@ try {
   assert.equal(await button(desktop, '使用 GitHub 登录').count(), 0)
   await desktop.unroute('**/rpc')
   await desktop.goto(origin)
-  await desktop.getByRole('tab', { name: '注册' }).click()
+  await button(desktop, '用密码创建账号').click()
   await desktop.getByLabel('用户名', { exact: true }).fill('reviewer')
   await desktop.getByLabel('登录邮箱（选填）').fill('reader@example.test')
   await desktop.getByLabel('密码', { exact: true }).fill(password)
@@ -279,8 +392,9 @@ try {
   await button(desktop, '创建账号并进入').click()
   await desktop.getByRole('link', { name: /我的笔记/ }).waitFor()
   assert.notEqual((await auth(desktop)).account, owner.account)
+  await verifyPasskey(browser, issues)
   assert.deepEqual(issues, [])
-  console.log('邮箱与 GitHub、移动端好友申请和建群、跨会话定位与离线阅读、语音录制与回退解码、扫码授权新设备并解密消息均通过。')
+  console.log('设备解锁、登录卡片尺寸、管理员令牌粘贴、邮箱与 GitHub、移动端好友申请和建群、离线阅读、语音解码和 MLS 新设备扫码授权均通过。')
 } finally {
   await browser.close()
 }

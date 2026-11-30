@@ -459,4 +459,24 @@ SELECT d.account, c.id, c.last_seq FROM lim_member m
 JOIN lim_device d ON d.id = m.device JOIN lim_conversation c ON c.id = m.conversation;
 )SQL";
 
+inline constexpr char kMigrationV7[] = R"SQL(
+CREATE TABLE lim_passkey_challenge (
+    challenge TEXT PRIMARY KEY NOT NULL CHECK (length(challenge) = 64),
+    origin TEXT NOT NULL,
+    new_account BLOB CHECK (length(new_account) = 16),
+    expires INTEGER NOT NULL
+) @strict@;
+CREATE INDEX lim_passkey_challenge_expiry ON lim_passkey_challenge(expires);
+CREATE TABLE lim_passkey (
+    rp_id TEXT NOT NULL,
+    credential_id BLOB NOT NULL CHECK (length(credential_id) BETWEEN 1 AND 1023),
+    account BLOB NOT NULL REFERENCES lim_account(id),
+    algorithm INTEGER NOT NULL CHECK (algorithm IN (-7, -257)),
+    public_key BLOB NOT NULL CHECK (length(public_key) BETWEEN 1 AND 512),
+    backup_eligible INTEGER NOT NULL CHECK (backup_eligible IN (0, 1)),
+    counter INTEGER NOT NULL CHECK (counter BETWEEN 0 AND 4294967295),
+    PRIMARY KEY (rp_id, credential_id)
+) @strict@;
+)SQL";
+
 } // namespace lim::storage_detail

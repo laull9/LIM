@@ -1629,8 +1629,132 @@ def run_server(test, directory, backend, env=None, conninfo=None, *, execute_sql
             socket_pending.close()
 
     verify_login_methods(test, config, env)
+    verify_passkeys(test, config, env, execute_sql)
     verify_limits(test, config, env, alice_token)
     print("HTTP RPC, WS, binary events, wait, durable replay and restart verified", flush=True)
+
+
+def verify_passkeys(executable, config, env, execute_sql):
+    origin = "http://localhost:5173"
+    options = json.loads(config.read_text())
+    options.update(passkey_origin=origin, rate_limit={"auth": 128})
+    passkey_config = config.with_name("passkeys.json")
+    passkey_config.write_text(json.dumps(options))
+    rp_hash = hashlib.sha256(b"localhost").digest()
+    device = {"device_id": uid(7800), "device_name": "Passkey fixture"}
+
+    with TemporaryDirectory() as temporary:
+        private_key = Path(temporary) / "passkey.pem"
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout",
+                        "-out", private_key], check=True, timeout=10)
+        public_key = subprocess.check_output(["openssl", "pkey", "-in", private_key,
+                                              "-pubout", "-outform", "DER"], timeout=10)
+        assert public_key[-65] == 4
+        cose_key = bytes.fromhex("a5010203262001215820") + public_key[-64:-32]
+        cose_key += bytes.fromhex("225820") + public_key[-32:]
+        credential = b"lim-es256-fixture-credential"
+        algorithm = -7
+
+        def client_data(request, operation, **overrides):
+            return json.dumps({"type": "webauthn." + operation, "challenge": request["challenge"],
+                               "origin": origin, "crossOrigin": False, **overrides}).encode()
+
+        def register(request, *, flags=0x45, rp=rp_hash, **overrides):
+            data = rp + struct.pack("!BI", flags, 0) + bytes(16)
+            data += struct.pack("!H", len(credential)) + credential + cose_key
+            return {"operation": "register", **device, "algorithm": algorithm,
+                    "credential_id_base64": encode_bytes(credential),
+                    "client_data_base64": encode_bytes(client_data(request, "create", **overrides)),
+                    "authenticator_data_base64": encode_bytes(data)}
+
+        def assertion(request, counter, *, flags=0x05, rp=rp_hash, **overrides):
+            data = rp + struct.pack("!BI", flags, counter)
+            client = client_data(request, "get", **overrides)
+            signed = data + hashlib.sha256(client).digest()
+            signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", private_key],
+                                                input=signed, timeout=10)
+            return {"operation": "login", **device,
+                    "credential_id_base64": encode_bytes(credential),
+                    "client_data_base64": encode_bytes(client),
+                    "authenticator_data_base64": encode_bytes(data),
+                    "signature_base64": encode_bytes(signature),
+                    "user_id_base64": handle}
+
+        with running_server(executable, passkey_config, env) as port, closing(Client(port)) as client:
+            def begin(operation):
+                return success(client, "account.passkey.begin", {"operation": operation})
+
+            def finish(params):
+                return client.rpc(call("account.passkey.finish", params))
+
+            assert success(client, "auth.providers", {})["passkey_origin"] == origin
+            request = begin("register")
+            assert request["rp_id"] == "localhost"
+            handle = request["user_id_base64"]
+            error(finish(register(request, origin="https://elsewhere.example")), -32001)
+            error(finish(register(request, crossOrigin=True)), -32001)
+            error(finish(register(request, rp=bytes(32))), -32001)
+            error(finish(register(request, flags=0x41)), -32001)
+            error(finish(register(begin("login"))), -32001, "login_ticket_expired")
+            error(finish({**register(request), "credential_id_base64": encode_bytes(b"wrong")}), -32001)
+            signup = finish(register(request))["result"]
+            assert signup["username"] == request["username"]
+            assert signup["account"].replace("-", "") == base64.b64decode(handle).hex()
+            client.tokens["passkey"] = signup["access_token"]
+            rooms = success(client, "conversation.list", {"generation": GENERATION}, "passkey")
+            assert {room["kind"] for room in rooms["conversations"]} == {"self", "system"}
+            error(finish(register(request)), -32001, "login_ticket_expired")
+            error(finish(register(begin("register"))), -32009, "identity_in_use")
+
+            request = begin("login")
+            proof = assertion(request, 1)
+            error(finish({**proof, "signature_base64": encode_bytes(b"bad signature")}), -32001)
+            error(finish({**proof, "user_id_base64": encode_bytes(bytes(16))}), -32001)
+            error(finish(assertion(request, 1, flags=1)), -32001)
+            error(finish(assertion(request, 1, rp=bytes(32))), -32001)
+            error(finish(assertion(request, 1, topOrigin=origin)), -32001)
+            error(finish(assertion(begin("register"), 1)), -32001, "login_ticket_expired")
+            login = finish(proof)["result"]
+            assert (login["account"], login["device"]) == (signup["account"], signup["device"])
+            error(finish(proof), -32001, "login_ticket_expired")
+            error(finish(assertion(begin("login"), 1)), -32001)
+            expired = assertion(begin("login"), 2)
+            execute_sql("UPDATE lim_passkey_challenge SET expires = 0")
+            error(finish(expired), -32001, "login_ticket_expired")
+
+        with running_server(executable, passkey_config, env) as port, closing(Client(port)) as client:
+            proof = {**assertion(begin("login"), 2), "device_id": uid(7801)}
+            def attempt(_):
+                with closing(Client(port)) as contender:
+                    return contender.rpc(call("account.passkey.finish", proof))
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(attempt, range(2)))
+            accepted = [reply["result"] for reply in results if "result" in reply]
+            assert len(accepted) == 1 and accepted[0]["account"] == signup["account"], results
+            assert accepted[0]["device"] == uid(7801)
+            error(next(reply for reply in results if "error" in reply), -32001, "login_ticket_expired")
+
+            private_key = Path(temporary) / "passkey-rsa.pem"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt",
+                            "rsa_keygen_bits:2048", "-out", private_key],
+                           check=True, timeout=10, stderr=subprocess.DEVNULL)
+            modulus = subprocess.check_output(["openssl", "rsa", "-in", private_key,
+                                               "-noout", "-modulus"], timeout=10, text=True)
+            cose_key = bytes.fromhex("a401030339010020590100" + modulus.strip().split("=")[1]
+                                     + "2143010001")
+            credential = b"lim-rs256-fixture-credential"
+            algorithm = -257
+            device = {**device, "device_id": uid(7802)}
+            request = begin("register")
+            handle = request["user_id_base64"]
+            synced = finish(register(request, flags=0x4D))["result"]
+            error(finish(assertion(begin("login"), 5)), -32001)
+            for counter in (5, 3):
+                login = finish(assertion(begin("login"), counter, flags=0x1D))["result"]
+                assert login["account"] == synced["account"]
+    print("Passkey signup, signed login, device reuse, restart, validation and one-use challenges verified",
+          flush=True)
 
 
 def verify_login_methods(executable, config, env):

@@ -105,6 +105,7 @@ def main():
             "storage": {"backend": "sqlite", "file": "demo.db"},
             "operator_token_sha256": token_digest(operator),
             "devices": [],
+            "passkey_origin": f"http://localhost:{args.web_port}",
         }
         if client_id := os.environ.get("LIM_GITHUB_CLIENT_ID"):
             if not os.environ.get("LIM_GITHUB_CLIENT_SECRET"):
@@ -135,7 +136,9 @@ def main():
                 "text": message,
             })
 
-        print(f"Web 客户端  http://127.0.0.1:{args.web_port}/", flush=True)
+        print(f"Web 客户端  http://localhost:{args.web_port}/", flush=True)
+        if "github" in settings:
+            print(f"GitHub 登录调试入口  {settings['github']['public_origin']}/", flush=True)
         print("在两个独立浏览器上下文分别登录（普通标签页会共享刷新令牌）：", flush=True)
         print(f"Alice  用户名 alice  密码 {password}", flush=True)
         print(f"Bob    用户名 bob    密码 {password}", flush=True)

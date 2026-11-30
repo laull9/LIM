@@ -20,11 +20,11 @@ xmake build lim-server
 python3 web/demo.py build/xmake/macosx/arm64/debug/lim-server
 ```
 
-打开 [本地客户端](http://127.0.0.1:5173/)。脚本会临时启动 SQLite 服务，注册 `alice` 和 `bob` 两个账号、自动登记演示设备、创建一段私聊并写入两条示例消息。终端会打印两个账号的用户名和统一密码。
+打开 [本地客户端](http://localhost:5173/)。脚本会临时启动 SQLite 服务，注册 `alice` 和 `bob` 两个账号、自动登记演示设备、创建一段私聊并写入两条示例消息。终端会打印两个账号的用户名和统一密码。
 
 同时体验收发时，用两个浏览器配置文件，或一个普通窗口和一个隐私窗口，分别登录 Alice 和 Bob。同一配置文件的普通标签页共享登录状态。体验顺序换号时，在同一窗口退出 Alice 再登录 Bob 即可，两个账号各自保留设备登记和草稿。新设备登录后可以看到账号已有的会话目录。按 `Ctrl+C` 停止服务并清理临时数据库。
 
-已有 `lim-server` 时，也可以用两个 xmake 任务分别启动持久后端与前端。`xmake dev-server` 使用 `build/dev/` 下的持久 SQLite 数据库，`xmake dev-web` 默认代理到 `http://127.0.0.1:7400`，可用 `--backend-url` 指向其他后端。普通用户直接注册或登录。旧版受控设备可点登录页下方的「使用设备令牌」。会话地址是 `/c/{conversation_id}`，支持浏览器前进后退。
+已有 `lim-server` 时，也可以用两个 xmake 任务分别启动持久后端与前端。`xmake dev-server` 使用 `build/dev/` 下的持久 SQLite 数据库，`xmake dev-web` 默认代理到 `http://127.0.0.1:7400`，可用 `--backend-url` 指向其他后端。普通用户直接注册或登录。受控设备可点「连接受控设备」，从剪贴板读取管理员分配的令牌并自动连接。浏览器拒绝读取时可在弹层里粘贴。会话地址是 `/c/{conversation_id}`，支持浏览器前进后退。
 
 ```sh
 xmake dev-server   # 终端 1
@@ -37,6 +37,8 @@ LIM_SERVER_URL=http://127.0.0.1:7400 pnpm dev
 在本地试用 GitHub 登录时，为开发进程设置 `LIM_GITHUB_CLIENT_ID` 和 `LIM_GITHUB_CLIENT_SECRET`，然后运行 `xmake dev`。OAuth App 的回调填 `http://127.0.0.1:5173/auth/github/callback`。自定义 Web 端口时相应修改回调；GitHub Enterprise 开发实例可通过 `LIM_GITHUB_ORIGIN` 指定。
 
 ## 产品流程
+
+新用户在首屏点「用设备解锁创建账号」，在系统窗口确认后直接进入聊天。LIM 自动分配用户名。回来时点「用设备解锁登录」。用密码登录或创建账号时，表单在弹层中打开。在同一浏览器重新登录会复用已有设备，换浏览器后可用已同步的通行密钥登录原账号，再按下方流程扫码授权加密设备。可在 [localhost 开发入口](http://localhost:5173/) 体验。[部署配置](../docs/rpc.md#通行密钥)
 
 1. 用用户名和密码注册，邮箱与昵称可选。注册后也能在「账号与设备 → 登录方式」保存登录邮箱。使用邮箱、用户名或已绑定的 GitHub 登录，会复用本机对应账号的设备身份。
 2. 在已配置 GitHub 的站点可点「使用 GitHub 登录」。创建新账号时选择 LIM 用户名。要继续使用已有账号，先用密码登录，在登录设置点「绑定 GitHub」。[部署配置](../docs/rpc.md#邮箱与-github-登录配置)

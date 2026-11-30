@@ -17,7 +17,7 @@ import :database;
 
 namespace lim::storage_detail {
 
-inline constexpr Sequence kSchemaVersion = 6;
+inline constexpr Sequence kSchemaVersion = 7;
 inline constexpr Sequence kText = 0;
 inline constexpr Sequence kJson = 1;
 inline constexpr Sequence kBinary = 2;
@@ -104,6 +104,21 @@ class SqlStore final : public Store {
     Result<std::string> issue_login_ticket(const LoginProof& source, SecretDigest digest, Sequence now) override;
     Result<AuthContext> login_with_ticket(SecretDigest digest, std::string_view issuer, Id new_account,
                                               std::string_view username, const DeviceLogin& grant) override;
+    Result<void> issue_passkey_challenge(std::string_view challenge, std::string_view origin,
+                                         std::optional<Id> new_account, Sequence now) override;
+    Result<Id> passkey_registration_account(std::string_view challenge, std::string_view origin,
+                                            Sequence now) override;
+    Result<PasskeyRecord> find_passkey(std::string_view rp_id,
+                                       std::span<const std::byte> credential_id) override;
+    Result<AuthContext> register_passkey(std::string_view challenge, std::string_view origin,
+                                         std::string_view rp_id,
+                                         std::span<const std::byte> credential_id,
+                                         const PasskeyRecord& passkey, std::string_view username,
+                                         const DeviceLogin& grant) override;
+    Result<AuthContext> login_with_passkey(std::string_view challenge, std::string_view origin,
+                                           std::string_view rp_id,
+                                           std::span<const std::byte> credential_id, Id account,
+                                           Sequence counter, const DeviceLogin& grant) override;
     Result<void> link_github(const Session& session, SecretDigest digest, std::string_view issuer, Sequence now) override;
     Result<void> unlink_github(const Session& session) override;
     Result<ReadReceipt> mark_read(const Session& session, Id conversation,

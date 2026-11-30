@@ -9,7 +9,7 @@ function main()
     end
 
     local state = dev.ensure_state({
-        port = port, backend = backend, reset = option.get("reset"),
+        port = port, web_port = option.get("web-port"), backend = backend, reset = option.get("reset"),
     })
     if not option.get("no-build") then
         dev.build_server()

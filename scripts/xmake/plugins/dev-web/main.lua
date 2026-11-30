@@ -12,7 +12,7 @@ function main()
     local port = tonumber(option.get("port")) or 5173
     local url = option.get("backend-url") or "http://127.0.0.1:7400"
     cprint("${bright}→ 启动 Vite " .. mode)
-    print("   Web     http://127.0.0.1:" .. port .. "/")
+    print("   Web     http://localhost:" .. port .. "/")
     print("   代理    /rpc、/v1/ → " .. url)
     print("   等价命令 LIM_SERVER_URL=" .. url .. " pnpm --dir web " .. mode)
     dev.run_foreground("vite", "node",

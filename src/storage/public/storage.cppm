@@ -165,6 +165,14 @@ struct AuthContext {
     Sequence refresh_expires;
 };
 
+struct PasskeyRecord {
+    Id account;
+    Sequence algorithm;
+    std::vector<std::byte> public_key;
+    bool backup_eligible;
+    Sequence counter;
+};
+
 struct DeviceSummary {
     Id id;
     std::string name;
@@ -283,6 +291,23 @@ class Store : public Chat {
     [[nodiscard]] virtual Result<std::string> issue_login_ticket(const LoginProof& source, SecretDigest digest, Sequence now) = 0;
     [[nodiscard]] virtual Result<AuthContext> login_with_ticket(SecretDigest digest, std::string_view issuer, Id new_account,
                                               std::string_view username, const DeviceLogin& grant) = 0;
+    [[nodiscard]] virtual Result<void> issue_passkey_challenge(std::string_view challenge,
+                                                               std::string_view origin,
+                                                               std::optional<Id> new_account,
+                                                               Sequence now) = 0;
+    [[nodiscard]] virtual Result<Id> passkey_registration_account(std::string_view challenge,
+                                                                  std::string_view origin,
+                                                                  Sequence now) = 0;
+    [[nodiscard]] virtual Result<PasskeyRecord>
+    find_passkey(std::string_view rp_id, std::span<const std::byte> credential_id) = 0;
+    [[nodiscard]] virtual Result<AuthContext>
+    register_passkey(std::string_view challenge, std::string_view origin, std::string_view rp_id,
+                     std::span<const std::byte> credential_id, const PasskeyRecord& passkey,
+                     std::string_view username, const DeviceLogin& grant) = 0;
+    [[nodiscard]] virtual Result<AuthContext>
+    login_with_passkey(std::string_view challenge, std::string_view origin, std::string_view rp_id,
+                       std::span<const std::byte> credential_id, Id account, Sequence counter,
+                       const DeviceLogin& grant) = 0;
     [[nodiscard]] virtual Result<void> link_github(const Session& session, SecretDigest digest, std::string_view issuer, Sequence now) = 0;
     [[nodiscard]] virtual Result<void> unlink_github(const Session& session) = 0;
     [[nodiscard]] virtual Result<ReadReceipt> mark_read(const Session& session, Id conversation,

@@ -123,7 +123,10 @@ std::expected<void, StorageOpenError> initialize(Database& db, Id generation) {
         if (version < 5) {
             apply_schema(db, kMigrationV5);
         }
-        apply_schema(db, kMigrationV6);
+        if (version < 6) {
+            apply_schema(db, kMigrationV6);
+        }
+        apply_schema(db, kMigrationV7);
         if (!postgres && db.query("PRAGMA foreign_key_check", {})->next()) {
             throw DatabaseError{};
         }
@@ -162,13 +165,18 @@ connect_store(const StorageOptions& options, bool create) {
 
 std::expected<void, StorageOpenError> apply_recovery(Database& db,
                                                      const StorageRecovery& recovery) {
+    constexpr Sequence kSchemaBeforePasskeys = 6;
     Transaction transaction(db, TransactionMode::Write);
     auto metadata =
         db.query(db.is_postgres()
                      ? "SELECT version, generation FROM lim_metadata WHERE singleton=1 FOR UPDATE"
                      : "SELECT version, generation FROM lim_metadata WHERE singleton=1",
                  {});
-    if (!metadata->next() || metadata->integer(0) != kSchemaVersion) {
+    if (!metadata->next()) {
+        return std::unexpected(StorageOpenError::UnsupportedSchema);
+    }
+    const auto version = metadata->integer(0);
+    if (version != kSchemaBeforePasskeys && version != kSchemaVersion) {
         return std::unexpected(StorageOpenError::UnsupportedSchema);
     }
     if (decode_id(metadata->bytes(1)) != recovery.snapshot_generation) {
@@ -201,7 +209,12 @@ std::expected<void, StorageOpenError> apply_recovery(Database& db,
         WHERE device IN (SELECT id FROM lim_device WHERE revoked = 1)
           AND conversation IN (SELECT id FROM lim_conversation WHERE profile = 'host')
     )SQL");
+    if (version == kSchemaBeforePasskeys) {
+        apply_schema(db, kMigrationV7);
+        db.exec("UPDATE lim_metadata SET version = $1 WHERE singleton = 1", {kSchemaVersion});
+    }
     db.exec("DELETE FROM lim_login_ticket");
+    db.exec("DELETE FROM lim_passkey_challenge");
     db.exec("UPDATE lim_auth_session SET revoked = 1");
     db.exec("UPDATE lim_metadata SET generation = $1 WHERE singleton = 1",
             {Bytes(recovery.new_generation.bytes)});

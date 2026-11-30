@@ -38,14 +38,15 @@ target_end()
 
 
 if os.projectdir() == os.scriptdir() then
-    add_requires("pkgconfig::libcrypto >=3.0", "pkgconfig::libcurl >=7.85", {system = true})
+    add_requires("pkgconfig::libcrypto >=3.0", "pkgconfig::libcurl >=7.85",
+        "pkgconfig::libfido2 >=1.14", {system = true})
 
     target("lim-server")
         set_kind("binary")
         set_languages("cxx23")
         set_warnings("allextra", "pedantic")
         add_deps("lim_storage")
-        add_packages("pkgconfig::libcrypto", "pkgconfig::libcurl")
+        add_packages("pkgconfig::libcrypto", "pkgconfig::libcurl", "pkgconfig::libfido2")
         add_sysincludedirs("inc/ltool")
         add_defines("LTOOL_USE_NLOHMANN_JSON=0", "LTOOL_USE_JSONCPP=0", "LTOOL_USE_SIMDJSON=0")
         add_files("apps/server/*.cppm")

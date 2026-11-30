@@ -23,6 +23,7 @@ import lim.server.auth;
 import lim.server.config;
 import lim.server.contract;
 import lim.server.hub;
+import lim.server.passkey;
 import lim.server.rate;
 import lim.storage;
 
@@ -118,8 +119,8 @@ std::span<const std::byte> byte_view(std::string_view text) {
     return std::as_bytes(std::span(text.data(), text.size()));
 }
 
-std::string decode_base64(std::string_view encoded) {
-    if (encoded.empty() || encoded.size() > kMaxEncodedPayload || encoded.size() % 4 != 0) {
+std::string decode_base64(std::string_view encoded, std::size_t limit = kMessageBytes) {
+    if (encoded.empty() || encoded.size() > 4 * ((limit + 2) / 3) || encoded.size() % 4 != 0) {
         throw InvalidParams{};
     }
     std::string bytes;
@@ -128,8 +129,7 @@ std::string decode_base64(std::string_view encoded) {
     } catch (const std::invalid_argument&) {
         throw InvalidParams{};
     }
-    if (bytes.empty() || bytes.size() > kMessageBytes ||
-        encode_base64(byte_view(bytes)) != encoded) {
+    if (bytes.empty() || bytes.size() > limit || encode_base64(byte_view(bytes)) != encoded) {
         throw InvalidParams{};
     }
     return bytes;
@@ -354,7 +354,9 @@ RpcError rate_error() {
 
 RateClass rpc_rate_class(const Json& request) {
     const auto method = rpc_method(request);
-    if (is_password_method(method) || method == "account.refresh" || method == "account.ticket.login") {
+    if (is_password_method(method) || method == "account.refresh" ||
+        method == "account.ticket.login" || method == "account.passkey.begin" ||
+        method == "account.passkey.finish") {
         return RateClass::Auth;
     }
     if (method == "message.send" || method == "conversation.start" ||
@@ -453,6 +455,93 @@ Json finish_login(Store& store, const AuthContext& context, const TokenPair& tok
     }
     hub.catalog(context.session.account);
     return auth_response(context, tokens);
+}
+
+std::string passkey_username(Id account) {
+    auto id = encode_id(account);
+    std::erase(id, '-');
+    return "lim_" + id.substr(0, 20);
+}
+
+Json begin_passkey(Store& store, const PasskeyConfig& config, bool registration) {
+    const auto challenge = random_token();
+    const auto account = registration ? random_id() : std::nullopt;
+    if (!challenge || (registration && !account)) {
+        throw std::runtime_error("cannot create passkey challenge");
+    }
+    require(store.issue_passkey_challenge(*challenge, config.origin, account, current_time()));
+    auto result = Json::object();
+    result["challenge"] = *challenge;
+    result["rp_id"] = config.rp_id;
+    if (account) {
+        result["user_id_base64"] = encode_base64(account->bytes);
+        result["username"] = passkey_username(*account);
+    }
+    return result;
+}
+
+Json finish_passkey(Store& store, const PasskeyConfig& config, bool registration,
+                    const Json& params, NotificationHub& hub) {
+    const auto client_data = decode_base64(text_field(params, "client_data_base64"), 4096);
+    const auto authenticator_data =
+        decode_base64(text_field(params, "authenticator_data_base64"), 4096);
+    const auto credential_id = decode_base64(text_field(params, "credential_id_base64"), 1023);
+    const auto device = id_field(params, "device_id");
+    const auto device_name = device_name_field(params);
+    const auto challenge = passkey_challenge(config, client_data, registration);
+    if (!challenge) {
+        throw from_failure(Failure{Error::Unauthenticated, std::nullopt});
+    }
+    const auto login = random_id();
+    const auto credential = random_id();
+    if (!login || !credential) {
+        throw std::runtime_error("cannot create login identifiers");
+    }
+    const auto tokens = make_tokens();
+    const DeviceLogin grant{*login,
+                            device,
+                            device_name,
+                            *credential,
+                            tokens.access_digest,
+                            tokens.refresh_digest,
+                            tokens.now,
+                            tokens.access_expires,
+                            tokens.refresh_expires};
+    const auto id = byte_view(credential_id);
+    if (registration) {
+        const auto algorithm = field(params, "algorithm");
+        if (!algorithm.is_number() || (algorithm != -7 && algorithm != -257)) {
+            throw InvalidParams{};
+        }
+        const auto account =
+            store.passkey_registration_account(*challenge, config.origin, grant.now);
+        require(account);
+        const auto passkey = read_passkey_registration(
+            config, *account, algorithm == -7 ? -7 : -257, credential_id, authenticator_data);
+        if (!passkey) {
+            throw from_failure(Failure{Error::Unauthenticated, std::nullopt});
+        }
+        const auto context = store.register_passkey(*challenge, config.origin, config.rp_id, id,
+                                                    *passkey, passkey_username(*account), grant);
+        require(context);
+        return finish_login(store, *context, tokens, device_name, false, hub);
+    }
+    const auto handle = decode_base64(text_field(params, "user_id_base64"), Id{}.bytes.size());
+    const auto signature = decode_base64(text_field(params, "signature_base64"), 512);
+    const auto passkey = store.find_passkey(config.rp_id, id);
+    require(passkey);
+    if (!std::ranges::equal(byte_view(handle), passkey->account.bytes)) {
+        throw from_failure(Failure{Error::Unauthenticated, std::nullopt});
+    }
+    const auto counter =
+        verify_passkey_assertion(config, *passkey, authenticator_data, client_data, signature);
+    if (!counter) {
+        throw from_failure(Failure{Error::Unauthenticated, std::nullopt});
+    }
+    const auto context = store.login_with_passkey(*challenge, config.origin, config.rp_id, id,
+                                                  passkey->account, *counter, grant);
+    require(context);
+    return finish_login(store, *context, tokens, device_name, true, hub);
 }
 
 Json proof_response(Store& store, const LoginProof& proof) {
@@ -990,6 +1079,9 @@ Json dispatch(Store& store, const Config& config, const Principal& principal,
     if (method == "auth.providers") {
         auto settings = Json::object();
         settings["email"] = true;
+        if (config.passkey) {
+            settings["passkey_origin"] = config.passkey->origin;
+        }
         if (config.github) {
             auto github = Json::object();
             github["authorize_url"] = config.github->origin + "/login/oauth/authorize";
@@ -998,6 +1090,17 @@ Json dispatch(Store& store, const Config& config, const Principal& principal,
             settings["github"] = std::move(github);
         }
         return settings;
+    }
+    if ((method == "account.passkey.begin" || method == "account.passkey.finish") &&
+        config.passkey) {
+        const auto operation = text_field(params, "operation");
+        if (operation != "register" && operation != "login") {
+            throw InvalidParams{};
+        }
+        const bool registration = operation == "register";
+        return method == "account.passkey.begin"
+                   ? begin_passkey(store, *config.passkey, registration)
+                   : finish_passkey(store, *config.passkey, registration, params, hub);
     }
     if (method == "account.ticket.login") {
         const auto digest = secret_digest(text_field(params, "ticket"));

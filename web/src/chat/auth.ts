@@ -55,15 +55,28 @@ function readDevice(key: string) {
   return accountDevices.get(key)
 }
 
-export function rememberAccountDevice({ username, device }: Pick<AuthResult, 'username' | 'device'>) {
-  const key = `${DEVICE_STORAGE_KEY}.${username.toLowerCase()}`
-  accountDevices.set(key, device)
+export function rememberAccountDevice({ account, username, device }: Pick<AuthResult, 'account' | 'username' | 'device'>) {
+  const keys = [`${DEVICE_STORAGE_KEY}.${username.toLowerCase()}`, `${DEVICE_STORAGE_KEY}.account.${account}`]
+  for (const key of keys) accountDevices.set(key, device)
   try {
-    localStorage.setItem(key, device)
+    for (const key of keys) localStorage.setItem(key, device)
     if (localStorage.getItem(DEVICE_STORAGE_KEY) === device) localStorage.removeItem(DEVICE_STORAGE_KEY)
   } catch {
     // Keep the binding in memory for this tab.
   }
+}
+
+export function connectWithAccountDevice(
+  account: string, connect: (device: string) => Promise<AuthResult>, signal: AbortSignal,
+) {
+  const key = `${DEVICE_STORAGE_KEY}.account.${account}`
+  async function finish() {
+    signal.throwIfAborted()
+    const auth = await connect(readDevice(key) ?? crypto.randomUUID())
+    rememberAccountDevice(auth)
+    return auth
+  }
+  return navigator.locks ? navigator.locks.request(key, { signal }, finish) : finish()
 }
 
 export function validEmail(value: string) {
