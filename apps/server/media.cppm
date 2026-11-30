@@ -4,6 +4,7 @@ module;
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string>
@@ -12,10 +13,10 @@ module;
 #include <utility>
 #include <vector>
 
-#include <LJson.hpp>
-#include <LString.hpp>
 
 export module lim.server.media;
+import lim.server.encoding;
+import lim.server.json;
 import lim.server.auth;
 import lim.server.binary;
 import lim.server.budget;
@@ -142,7 +143,7 @@ std::string sanitize_filename(std::string_view raw) {
             break;
         }
     }
-    if (!LString::valid_utf8(cleaned)) {
+    if (!valid_utf8(cleaned)) {
         return "attachment";
     }
     return cleaned;
@@ -150,11 +151,11 @@ std::string sanitize_filename(std::string_view raw) {
 
 Json meta_json(const MediaMeta& meta) {
     auto doc = Json::object();
-    doc["media_id"] = encode_id(meta.id);
-    doc["conversation_id"] = encode_id(meta.conversation);
-    doc["mime_type"] = meta.mime_type;
-    doc["filename"] = meta.filename;
-    doc["size"] = meta.size_bytes;
+    doc.set("media_id", encode_id(meta.id));
+    doc.set("conversation_id", encode_id(meta.conversation));
+    doc.set("mime_type", meta.mime_type);
+    doc.set("filename", meta.filename);
+    doc.set("size", meta.size_bytes);
     return doc;
 }
 
@@ -279,9 +280,9 @@ MediaReply init_media_upload(Store& store, const Config& config, std::string_vie
         return from_wire(wire_error(created.error()));
     }
     auto reply = Json::object();
-    reply["media_id"] = encode_id(*media_id);
-    reply["chunk_size"] = static_cast<Sequence>(kMediaChunkBytes);
-    reply["max_bytes"] = static_cast<Sequence>(kMediaMaxBytes);
+    reply.set("media_id", encode_id(*media_id));
+    reply.set("chunk_size", static_cast<Sequence>(kMediaChunkBytes));
+    reply.set("max_bytes", static_cast<Sequence>(kMediaMaxBytes));
     return MediaReply{200, reply.dump(), "application/json", {}, {}, false, false};
 }
 
@@ -298,7 +299,7 @@ MediaReply upload_media_chunk(Store& store, const Config& config, std::string_vi
         return from_wire(wire_error(stored.error()));
     }
     auto reply = Json::object();
-    reply["ok"] = true;
+    reply.set("ok", true);
     return MediaReply{200, reply.dump(), "application/json", {}, {}, false, false};
 }
 

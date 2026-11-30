@@ -8,6 +8,7 @@ module;
 #include <string_view>
 
 export module lim.server.github;
+import lim.server.json;
 import lim.server.config;
 import lim.storage;
 

@@ -5,22 +5,25 @@ module;
 #include <cstddef>
 #include <deque>
 #include <exception>
+#include <expected>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <semaphore>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "cinatra.hpp"
-#include <LString.hpp>
 #include <openssl/evp.h>
-#include <pkgs/cinatra/asio/system_timer.hpp>
-#include <pkgs/cinatra/asio/thread_pool.hpp>
+#include <asio/system_timer.hpp>
+#include <asio/thread_pool.hpp>
 
 export module lim.server.websocket;
+import lim.server.encoding;
+import lim.server.json;
 import lim.server.auth;
 import lim.server.budget;
 import lim.server.config;
@@ -30,7 +33,7 @@ import lim.storage;
 
 export namespace lim::server {
 
-LWeb::Task<> websocket_session(LWeb::Request& request, LWeb::Response& response,
+Task<> websocket_session(Request& request, Response& response,
                                const Config& config, Store& store, NotificationHub& hub,
                                asio::thread_pool& worker, std::counting_semaphore<8>& slots,
                                ByteBudget& queue_budget, ByteBudget& input_budget);
@@ -41,7 +44,6 @@ namespace lim::server {
 namespace {
 
 using namespace std::chrono_literals;
-using Status = LWeb::HttpStatus;
 using Connection = cinatra::coro_http_connection;
 using Opcode = cinatra::opcode;
 
@@ -102,12 +104,8 @@ std::optional<std::string> handshake_key(std::string_view key) {
     if (key.size() != 24) {
         return std::nullopt;
     }
-    try {
-        const auto raw = LString::base64_decode(key);
-        if (raw.size() != 16 || LString::base64_encode(raw) != key) {
-            return std::nullopt;
-        }
-    } catch (const std::invalid_argument&) {
+    const auto raw = base64_decode(key, 16);
+    if (!raw || raw->size() != 16) {
         return std::nullopt;
     }
     const std::string transcript = std::string(key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -118,24 +116,24 @@ std::optional<std::string> handshake_key(std::string_view key) {
         size != digest.size()) {
         return std::nullopt;
     }
-    return LString::base64_encode(
+    return base64_encode(
         std::string_view(reinterpret_cast<const char*>(digest.data()), digest.size()));
 }
 
 Json envelope(std::string_view type) {
     auto doc = Json::object();
-    doc["v"] = 1;
-    doc["type"] = std::string(type);
+    doc.set("v", 1);
+    doc.set("type", std::string(type));
     return doc;
 }
 
 std::string error_frame(std::string_view code, bool retryable = false,
                         std::optional<Id> call_id = {}) {
     auto doc = envelope("error");
-    doc["code"] = std::string(code);
-    doc["retryable"] = retryable;
+    doc.set("code", std::string(code));
+    doc.set("retryable", retryable);
     if (call_id && *call_id != Id{}) {
-        doc["call_id"] = encode_id(*call_id);
+        doc.set("call_id", encode_id(*call_id));
     }
     return doc.dump();
 }
@@ -176,14 +174,14 @@ std::optional<Json> ice_candidate(const Json& doc) {
     if (address.empty()) {
         return std::nullopt;
     }
-    candidate["candidate"] = address;
+    candidate.set("candidate", address);
     for (const auto* name : {"sdpMid", "usernameFragment"}) {
         if (source.contains(name)) {
             const auto value = source[name];
             if (!value.is_null() && !value.is_string()) {
                 return std::nullopt;
             }
-            candidate[name] = value;
+            candidate.set(name, value);
         }
     }
     std::optional<Sequence> index;
@@ -195,7 +193,7 @@ std::optional<Json> ice_candidate(const Json& doc) {
                 return std::nullopt;
             }
         }
-        candidate["sdpMLineIndex"] = value;
+        candidate.set("sdpMLineIndex", value);
     }
     if ((!source.contains("sdpMid") || source["sdpMid"].is_null()) && !index) {
         return std::nullopt;
@@ -206,15 +204,15 @@ std::optional<Json> ice_candidate(const Json& doc) {
 bool populate_call(Json& relay, const Json& doc, CallAction action, Id device) {
     switch (action) {
     case CallAction::Ringing:
-        relay["device_id"] = encode_id(device);
+        relay.set("device_id", encode_id(device));
         return true;
     case CallAction::Accept: {
         const auto sdp = field(doc, "sdp");
         if (sdp.empty()) {
             return false;
         }
-        relay["device_id"] = encode_id(device);
-        relay["sdp"] = sdp;
+        relay.set("device_id", encode_id(device));
+        relay.set("sdp", sdp);
         return true;
     }
     case CallAction::Reject:
@@ -225,13 +223,13 @@ bool populate_call(Json& relay, const Json& doc, CallAction action, Id device) {
                                : (reason == "normal" || reason == "cancel" || reason == "timeout" ||
                                   reason == "failed");
         if (valid) {
-            relay["reason"] = reason;
+            relay.set("reason", reason);
         }
         return valid;
     }
     case CallAction::Ice:
         if (auto candidate = ice_candidate(doc)) {
-            relay["candidate"] = std::move(*candidate);
+            relay.set("candidate", *candidate);
             return true;
         }
         return false;
@@ -249,12 +247,12 @@ bool populate_invite(Json& relay, const Json& doc, const Session& session) {
         if (!parse_sequence(epoch)) {
             return false;
         }
-        relay["mls_epoch"] = epoch;
+        relay.set("mls_epoch", epoch);
     }
-    relay["media"] = "audio";
-    relay["sdp"] = sdp;
-    relay["from_account"] = encode_id(session.account);
-    relay["from_device"] = encode_id(session.device);
+    relay.set("media", "audio");
+    relay.set("sdp", sdp);
+    relay.set("from_account", encode_id(session.account));
+    relay.set("from_device", encode_id(session.device));
     return true;
 }
 
@@ -270,7 +268,7 @@ struct Frame {
     unsigned int close_status = 0;
 };
 
-LWeb::Task<std::optional<Frame>> read_frame(Connection& connection, std::size_t limit,
+Task<std::optional<Frame>> read_frame(Connection& connection, std::size_t limit,
                                             ByteBudget::Lease& input) {
     // Cinatra's reader writes control replies itself. Parse bounded frames here so
     // pong, close and application notices always share the single writer.
@@ -337,7 +335,7 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
           wake_(executor_), done_(executor_), idle_(executor_), access_deadline_(executor_),
           write_deadline_(executor_), budget_(queue_budget), input_budget_(input_budget) {}
 
-    LWeb::Task<> run(std::string nonce) {
+    Task<> run(std::string nonce) {
         const auto weak = weak_from_this();
         const Subscription subscription(hub_, [weak](Notice notice) {
             if (const auto self = weak.lock()) {
@@ -346,8 +344,8 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
         });
         watch_ = subscription.watch();
         auto challenge = envelope("session.challenge");
-        challenge["nonce"] = std::move(nonce);
-        challenge["expires_in"] = 5;
+        challenge.set("nonce", nonce);
+        challenge.set("expires_in", 5);
         enqueue(challenge.dump());
         writer().via(connection_.get_executor()).start([self = shared_from_this()](auto&&) {
             self->connection_.close();
@@ -479,16 +477,16 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
         }
         const bool catalog = notice.kind == NoticeKind::Catalog;
         auto doc = envelope(catalog ? "catalog.changed" : "sync.hint");
-        doc["recovery_generation"] = encode_id(config_.generation);
+        doc.set("recovery_generation", encode_id(config_.generation));
         if (!catalog) {
-            doc["conversation_id"] = encode_id(notice.conversation);
-            doc["up_to"] = std::to_string(notice.up_to);
+            doc.set("conversation_id", encode_id(notice.conversation));
+            doc.set("up_to", std::to_string(notice.up_to));
         }
         enqueue(doc.dump(), Opcode::text,
                 catalog ? std::nullopt : std::optional(notice.conversation), notice.up_to, catalog);
     }
 
-    LWeb::Task<std::error_code> write(std::string_view text, Opcode opcode) {
+    Task<std::error_code> write(std::string_view text, Opcode opcode) {
         write_deadline_.expires_after(2s);
         write_deadline_.async_wait([weak = weak_from_this()](const std::error_code& error) {
             if (!error) {
@@ -502,7 +500,7 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
         co_return result;
     }
 
-    LWeb::Task<> writer() {
+    Task<> writer() {
         while (true) {
             std::optional<Outgoing> frame;
             std::optional<unsigned int> close;
@@ -584,7 +582,7 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
         });
     }
 
-    LWeb::Task<bool> authenticate(const Json& doc) {
+    Task<bool> authenticate(const Json& doc) {
         const auto generation = parse_id(field(doc, "generation"));
         const auto token = field(doc, "token");
         if (field(doc, "type") != "session.authenticate" || token.empty() || !generation) {
@@ -605,9 +603,9 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
                 if (result) {
                     hub_.identify(watch_, *result->session, result->login);
                     auto ready = envelope("session.ready");
-                    ready["recovery_generation"] = encode_id(generation);
-                    ready["account"] = encode_id(result->session->account);
-                    ready["device"] = encode_id(result->session->device);
+                    ready.set("recovery_generation", encode_id(generation));
+                    ready.set("account", encode_id(result->session->account));
+                    ready.set("device", encode_id(result->session->device));
                     enqueue(ready.dump());
                 }
                 return result;
@@ -649,7 +647,7 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
                 hub_.invite(watch_, key, std::move(*peer), frame);
             } else if (peer.error().code == Error::NotFoundOrForbidden) {
                 auto rejected = call_frame(key, "call.reject");
-                rejected["reason"] = "declined";
+                rejected.set("reason", "declined");
                 enqueue(rejected.dump());
             } else {
                 const auto detail = failure_info(peer.error().code);
@@ -679,7 +677,7 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
         }
     }
 
-    LWeb::Task<> call_command(const Json& doc, std::string_view type) {
+    Task<> call_command(const Json& doc, std::string_view type) {
         const auto id = parse_id(field(doc, "call_id"));
         if (!take_call_token()) {
             enqueue(error_frame("rate_limited", true, id));
@@ -727,7 +725,7 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
         }
     }
 
-    LWeb::Task<> command(const Json& doc, std::string_view type) {
+    Task<> command(const Json& doc, std::string_view type) {
         if (type.starts_with("call.")) {
             co_await call_command(doc, type);
             co_return;
@@ -742,13 +740,12 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
             co_return;
         }
         const auto array = doc["conversations"];
-        if (array.json_size() > NotificationHub::kSubscriptions) {
+        if (array.size() > NotificationHub::kSubscriptions) {
             enqueue(error_frame("subscription_limit"));
             co_return;
         }
         std::vector<Id> rooms;
-        for (std::size_t index = 0; index < array.json_size(); ++index) {
-            const auto item = array[index];
+        for (const auto& item : array.elements()) {
             const auto room = item.is_string() ? parse_id(item.as_string()) : std::nullopt;
             if (!room || *room == Id{}) {
                 enqueue(error_frame("invalid_argument"));
@@ -791,14 +788,14 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
                 for (const auto& room : *allowed) {
                     entries.push_back(encode_id(room));
                 }
-                reply["conversations"] = std::move(entries);
+                reply.set("conversations", entries);
                 enqueue(reply.dump());
             },
             worker_.get_executor());
         result.value();
     }
 
-    LWeb::Task<> reader() {
+    Task<> reader() {
         ByteBudget::Lease input(input_budget_);
         std::optional<std::string> fragmented;
         unsigned int auth_frames = 0;
@@ -909,7 +906,7 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
 
 } // namespace
 
-LWeb::Task<> websocket_session(LWeb::Request& request, LWeb::Response& response,
+Task<> websocket_session(Request& request, Response& response,
                                const Config& config, Store& store, NotificationHub& hub,
                                asio::thread_pool& worker, std::counting_semaphore<8>& slots,
                                ByteBudget& queue_budget, ByteBudget& input_budget) {

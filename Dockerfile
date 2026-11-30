@@ -23,10 +23,10 @@ RUN curl -fsSL "https://github.com/xmake-io/xmake/releases/download/v${XMAKE_VER
 ENV XMAKE_ROOT=y
 ENV PATH=/usr/lib/llvm-20/bin:$PATH
 WORKDIR /build/lim
-COPY xmake.lua ./
+COPY xmake.lua xmake-requires.lock ./
 COPY apps/ apps/
 COPY src/ src/
-COPY inc/ltool/ inc/ltool/
+COPY third_party/ third_party/
 COPY scripts/xmake/ scripts/xmake/
 COPY tests/ tests/
 RUN xmake f -y -m release --toolchain=clang --bin=/usr/lib/llvm-20/bin --runtimes=c++_shared -o /build/out \

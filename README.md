@@ -15,10 +15,9 @@ GHCR 镜像发布后，在仓库根目录运行 `docker compose up -d`，然后�
 
 ## 构建与测试
 
-需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。构建独立服务还需要 libcurl 7.85+ 和 libfido2 1.14+ 开发包。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。
+需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。构建独立服务还需要 libcurl 7.85+ 和 libfido2 1.14+ 开发包。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。xmake 会获取固定版本的 standalone Asio 1.36.0 和 yyjson 0.12.0。
 
 ```sh
-git submodule update --init inc/ltool
 xmake f -m debug --toolchain=clang -o build/xmake
 xmake
 xmake test --output-on-failure
@@ -100,7 +99,7 @@ xmake project -k compile_commands --lsp=clangd build/ide
 
 ## 独立服务
 
-`lim-server` 使用 LTool 的 LWeb 和 LJson，通过 `--config FILE` 启动。依赖、设备和操作员凭据配置、方法表及请求示例见 [JSON-RPC 2.0](docs/rpc.md)。原始正文收发和低开销在线提示见 [二进制 HTTP](docs/protocol.md)。
+`lim-server` 通过 `--config FILE` 启动。依赖、设备和操作员凭据配置、方法表及请求示例见 [JSON-RPC 2.0](docs/rpc.md)。原始正文收发和低开销在线提示见 [二进制 HTTP](docs/protocol.md)。
 
 [LIM Web demo](web/README.md#启动双端-demo) 用临时 SQLite 数据库注册两个演示账号、登录并自动登记设备，在两个隔离浏览器上下文中完成收发。也可以连接现有服务；受控设备令牌入口仍然保留。
 

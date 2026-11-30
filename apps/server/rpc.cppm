@@ -4,6 +4,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <expected>
 #include <map>
 #include <optional>
 #include <ranges>
@@ -13,12 +14,13 @@ module;
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
-#include <LJson.hpp>
-#include <LString.hpp>
 
 export module lim.server.rpc;
+import lim.server.encoding;
+import lim.server.json;
 import lim.server.auth;
 import lim.server.config;
 import lim.server.contract;
@@ -111,7 +113,7 @@ Sequence sequence_field(const Json& params, const char* key) {
 }
 
 std::string encode_base64(std::span<const std::byte> bytes) {
-    return LString::base64_encode(
+    return base64_encode(
         std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
 
@@ -120,19 +122,11 @@ std::span<const std::byte> byte_view(std::string_view text) {
 }
 
 std::string decode_base64(std::string_view encoded, std::size_t limit = kMessageBytes) {
-    if (encoded.empty() || encoded.size() > 4 * ((limit + 2) / 3) || encoded.size() % 4 != 0) {
+    auto bytes = base64_decode(encoded, limit);
+    if (!bytes) {
         throw InvalidParams{};
     }
-    std::string bytes;
-    try {
-        bytes = LString::base64_decode(encoded);
-    } catch (const std::invalid_argument&) {
-        throw InvalidParams{};
-    }
-    if (bytes.empty() || bytes.size() > limit || encode_base64(byte_view(bytes)) != encoded) {
-        throw InvalidParams{};
-    }
-    return bytes;
+    return std::move(*bytes);
 }
 
 std::string_view trim(std::string_view input) {
@@ -148,7 +142,7 @@ std::string_view trim(std::string_view input) {
 std::string device_name_field(const Json& params) {
     const auto raw = text_field(params, "device_name");
     const auto value = trim(raw);
-    if (value.empty() || value.size() > 64 || !LString::valid_utf8(value)) {
+    if (value.empty() || value.size() > 64 || !valid_utf8(value)) {
         throw InvalidParams{};
     }
     return std::string(value);
@@ -156,7 +150,7 @@ std::string device_name_field(const Json& params) {
 
 std::string search_prefix(std::string_view input) {
     const auto value = trim(input);
-    if (value.empty() || value.size() > 48 || !LString::valid_utf8(value)) {
+    if (value.empty() || value.size() > 48 || !valid_utf8(value)) {
         throw InvalidParams{};
     }
     std::string result;
@@ -177,14 +171,14 @@ std::string search_prefix(std::string_view input) {
 
 std::string make_system_payload(std::string_view title, std::string_view text) {
     auto doc = Json::object();
-    doc["v"] = 1;
-    doc["lim_msg"] = true;
-    doc["kind"] = "system";
+    doc.set("v", 1);
+    doc.set("lim_msg", true);
+    doc.set("kind", "system");
     if (!title.empty()) {
-        doc["title"] = std::string(title);
+        doc.set("title", std::string(title));
     }
-    doc["text"] = std::string(text);
-    doc["ts"] = current_time() * 1000;
+    doc.set("text", std::string(text));
+    doc.set("ts", current_time() * 1000);
     return doc.dump();
 }
 
@@ -236,15 +230,15 @@ TokenPair make_tokens() {
 
 Json auth_response(const AuthContext& context, const TokenPair& tokens) {
     auto result = Json::object();
-    result["generation"] = encode_id(context.session.generation);
-    result["account"] = encode_id(context.session.account);
-    result["device"] = encode_id(context.session.device);
-    result["username"] = context.username;
-    result["display_name"] = context.display_name;
-    result["access_token"] = tokens.access;
-    result["refresh_token"] = tokens.refresh;
-    result["access_expires_at"] = tokens.access_expires;
-    result["refresh_expires_at"] = tokens.refresh_expires;
+    result.set("generation", encode_id(context.session.generation));
+    result.set("account", encode_id(context.session.account));
+    result.set("device", encode_id(context.session.device));
+    result.set("username", context.username);
+    result.set("display_name", context.display_name);
+    result.set("access_token", tokens.access);
+    result.set("refresh_token", tokens.refresh);
+    result.set("access_expires_at", tokens.access_expires);
+    result.set("refresh_expires_at", tokens.refresh_expires);
     return result;
 }
 
@@ -257,10 +251,10 @@ struct RpcError {
 RpcError from_failure(const Failure& failure) {
     const auto detail = failure_info(failure.code);
     auto data = Json::object();
-    data["name"] = std::string(detail.name);
-    data["retryable"] = detail.retryable;
+    data.set("name", std::string(detail.name));
+    data.set("retryable", detail.retryable);
     if (failure.sequence) {
-        data["sequence"] = std::to_string(*failure.sequence);
+        data.set("sequence", std::to_string(*failure.sequence));
     }
     return {detail.rpc, detail.rpc == -32602 ? "Invalid params" : detail.name, std::move(data)};
 }
@@ -273,7 +267,7 @@ template <typename T> void require(const Result<T>& result) {
 
 Json accepted() {
     auto result = Json::object();
-    result["ok"] = true;
+    result.set("ok", true);
     return result;
 }
 
@@ -297,9 +291,9 @@ void require_operator(const Principal& principal) {
 
 Json profile_json(const AccountProfile& profile) {
     auto result = Json::object();
-    result["account"] = encode_id(profile.id);
-    result["username"] = profile.username;
-    result["display_name"] = profile.display_name;
+    result.set("account", encode_id(profile.id));
+    result.set("username", profile.username);
+    result.set("display_name", profile.display_name);
     return result;
 }
 
@@ -307,24 +301,24 @@ Json profile_json(const AccountProfile& profile) {
 
 Json summary_json(const ConversationSummary& summary) {
     auto result = Json::object();
-    result["conversation_id"] = encode_id(summary.id);
-    result["after"] = std::to_string(summary.after);
-    result["last_seq"] = std::to_string(summary.last_seq);
-    result["read_seq"] = std::to_string(summary.read_seq);
-    result["profile"] = summary.profile;
+    result.set("conversation_id", encode_id(summary.id));
+    result.set("after", std::to_string(summary.after));
+    result.set("last_seq", std::to_string(summary.last_seq));
+    result.set("read_seq", std::to_string(summary.read_seq));
+    result.set("profile", summary.profile);
     if (summary.group_instance_id) {
-        result["group_instance_id"] = encode_id(*summary.group_instance_id);
-        result["epoch"] = std::to_string(summary.epoch);
-        result["rekey_required"] = summary.rekey_required;
+        result.set("group_instance_id", encode_id(*summary.group_instance_id));
+        result.set("epoch", std::to_string(summary.epoch));
+        result.set("rekey_required", summary.rekey_required);
     }
     if (summary.account_scoped) {
-        result["kind"] = summary.kind;
-        result["title"] = summary.title;
+        result.set("kind", summary.kind);
+        result.set("title", summary.title);
         Json members = Json::array();
         for (const auto& member : summary.members) {
             members.push_back(profile_json(member));
         }
-        result["members"] = std::move(members);
+        result.set("members", members);
     }
     return result;
 }
@@ -345,8 +339,8 @@ bool is_password_method(std::string_view method) {
 
 RpcError rate_error() {
     auto data = Json::object();
-    data["name"] = "rate_limited";
-    data["retryable"] = true;
+    data.set("name", "rate_limited");
+    data.set("retryable", true);
     return {-32029, "rate_limited", std::move(data)};
 }
 
@@ -471,11 +465,11 @@ Json begin_passkey(Store& store, const PasskeyConfig& config, bool registration)
     }
     require(store.issue_passkey_challenge(*challenge, config.origin, account, current_time()));
     auto result = Json::object();
-    result["challenge"] = *challenge;
-    result["rp_id"] = config.rp_id;
+    result.set("challenge", *challenge);
+    result.set("rp_id", config.rp_id);
     if (account) {
-        result["user_id_base64"] = encode_base64(account->bytes);
-        result["username"] = passkey_username(*account);
+        result.set("user_id_base64", encode_base64(account->bytes));
+        result.set("username", passkey_username(*account));
     }
     return result;
 }
@@ -510,14 +504,15 @@ Json finish_passkey(Store& store, const PasskeyConfig& config, bool registration
     const auto id = byte_view(credential_id);
     if (registration) {
         const auto algorithm = field(params, "algorithm");
-        if (!algorithm.is_number() || (algorithm != -7 && algorithm != -257)) {
+        const bool es256 = algorithm.equals_number(-7);
+        if (!es256 && !algorithm.equals_number(-257)) {
             throw InvalidParams{};
         }
         const auto account =
             store.passkey_registration_account(*challenge, config.origin, grant.now);
         require(account);
         const auto passkey = read_passkey_registration(
-            config, *account, algorithm == -7 ? -7 : -257, credential_id, authenticator_data);
+            config, *account, es256 ? -7 : -257, credential_id, authenticator_data);
         if (!passkey) {
             throw from_failure(Failure{Error::Unauthenticated, std::nullopt});
         }
@@ -553,9 +548,9 @@ Json proof_response(Store& store, const LoginProof& proof) {
     const auto username = store.issue_login_ticket(proof, *digest, current_time());
     require(username);
     auto result = Json::object();
-    result["ticket"] = *token;
-    result["username"] = *username;
-    result["handle"] = proof.handle;
+    result.set("ticket", *token);
+    result.set("username", *username);
+    result.set("handle", proof.handle);
     return result;
 }
 
@@ -629,7 +624,7 @@ Json search_accounts(Store& store, const Principal& principal, const Json& param
         users.push_back(profile_json(account));
     }
     auto result = Json::object();
-    result["users"] = std::move(users);
+    result.set("users", users);
     return result;
 }
 
@@ -637,10 +632,10 @@ Json start_conversation(Store& store, const Principal& principal, const Json& pa
                         NotificationHub& hub) {
     const auto& session = device_session(principal, params);
     const auto requested = field(params, "account_ids");
-    if (!requested.is_array() || requested.json_size() == 0 || requested.json_size() > 8) {
+    if (!requested.is_array() || requested.size() == 0 || requested.size() > 8) {
         throw InvalidParams{};
     }
-    if (requested.json_size() == 1 && requested[0].is_string()) {
+    if (requested.size() == 1 && requested[0].is_string()) {
         const auto single = parse_id(requested[0].as_string());
         if (single && *single == session.account) {
             const auto defaults = ensure_defaults(
@@ -653,8 +648,7 @@ Json start_conversation(Store& store, const Principal& principal, const Json& pa
         }
     }
     std::vector<Id> targets;
-    for (std::size_t index = 0; index < requested.json_size(); ++index) {
-        const auto value = requested[index];
+    for (const auto& value : requested.elements()) {
         if (!value.is_string()) {
             throw InvalidParams{};
         }
@@ -668,7 +662,7 @@ Json start_conversation(Store& store, const Principal& principal, const Json& pa
     std::string title;
     if (params.contains("title")) {
         title = std::string(trim(text_field(params, "title")));
-        if (title.empty() || title.size() > 64 || !LString::valid_utf8(title)) {
+        if (title.empty() || title.size() > 64 || !valid_utf8(title)) {
             throw InvalidParams{};
         }
     }
@@ -696,34 +690,34 @@ Json start_conversation(Store& store, const Principal& principal, const Json& pa
 
 Json contact_json(const ContactEntry& contact) {
     auto result = profile_json({contact.account, contact.username, contact.display_name});
-    result["remark"] = contact.remark;
-    result["group_tag"] = contact.group_tag;
-    result["starred"] = contact.starred;
-    result["updated_at"] = contact.updated_at;
+    result.set("remark", contact.remark);
+    result.set("group_tag", contact.group_tag);
+    result.set("starred", contact.starred);
+    result.set("updated_at", contact.updated_at);
     return result;
 }
 
 Json request_json(const ContactRequest& request) {
     auto result = Json::object();
-    result["request_id"] = encode_id(request.id);
-    result["from_account"] = encode_id(request.from_account);
-    result["from_username"] = request.from_username;
-    result["from_display_name"] = request.from_display_name;
-    result["to_account"] = encode_id(request.to_account);
-    result["to_username"] = request.to_username;
-    result["to_display_name"] = request.to_display_name;
-    result["note"] = request.note;
-    result["status"] = request.status;
-    result["created_at"] = request.created_at;
-    result["updated_at"] = request.updated_at;
+    result.set("request_id", encode_id(request.id));
+    result.set("from_account", encode_id(request.from_account));
+    result.set("from_username", request.from_username);
+    result.set("from_display_name", request.from_display_name);
+    result.set("to_account", encode_id(request.to_account));
+    result.set("to_username", request.to_username);
+    result.set("to_display_name", request.to_display_name);
+    result.set("note", request.note);
+    result.set("status", request.status);
+    result.set("created_at", request.created_at);
+    result.set("updated_at", request.updated_at);
     return result;
 }
 
 Json outcome_json(const ContactRequestOutcome& outcome) {
     auto result = Json::object();
-    result["request"] = request_json(outcome.request);
+    result.set("request", request_json(outcome.request));
     if (outcome.contact) {
-        result["contact"] = contact_json(*outcome.contact);
+        result.set("contact", contact_json(*outcome.contact));
     }
     return result;
 }
@@ -734,7 +728,7 @@ std::optional<std::string> optional_contact_text(const Json& params, const char*
         return std::nullopt;
     }
     auto value = text_field(params, key);
-    if (value.size() > limit || value.find('\0') != value.npos || !LString::valid_utf8(value)) {
+    if (value.size() > limit || value.find('\0') != value.npos || !valid_utf8(value)) {
         throw InvalidParams{};
     }
     return value;
@@ -748,7 +742,7 @@ Json list_contacts(Store& store, const Session& session) {
         entries.push_back(contact_json(contact));
     }
     auto result = Json::object();
-    result["contacts"] = std::move(entries);
+    result.set("contacts", entries);
     return result;
 }
 
@@ -767,7 +761,7 @@ Json update_contact(Store& store, const Session& session, const Json& params) {
                                               group, starred, current_time());
     require(updated);
     auto result = Json::object();
-    result["contact"] = contact_json(*updated);
+    result.set("contact", contact_json(*updated));
     return result;
 }
 
@@ -787,7 +781,7 @@ Json send_contact_request(Store& store, const Session& session, const Json& para
         hub.catalog(session.account);
     }
     auto result = outcome_json(*outcome);
-    result["auto_accepted"] = outcome->auto_accepted;
+    result.set("auto_accepted", outcome->auto_accepted);
     return result;
 }
 
@@ -803,8 +797,8 @@ Json list_contact_requests(Store& store, const Session& session) {
         outgoing.push_back(request_json(request));
     }
     auto result = Json::object();
-    result["incoming"] = std::move(incoming);
-    result["outgoing"] = std::move(outgoing);
+    result.set("incoming", incoming);
+    result.set("outgoing", outgoing);
     return result;
 }
 
@@ -844,7 +838,7 @@ Json list_blocks(Store& store, const Session& session) {
         entries.push_back(profile_json(profile));
     }
     auto result = Json::object();
-    result["blocks"] = std::move(entries);
+    result.set("blocks", entries);
     return result;
 }
 
@@ -856,8 +850,8 @@ Json account_prefs(Store& store, const Session& session, const Json& params, boo
                            : store.get_account_prefs(session);
     require(prefs);
     auto result = Json::object();
-    result["direct_policy"] = prefs->direct_policy;
-    result["call_policy"] = prefs->call_policy;
+    result.set("direct_policy", prefs->direct_policy);
+    result.set("call_policy", prefs->call_policy);
     return result;
 }
 
@@ -867,7 +861,7 @@ Json add_contact(Store& store, const Principal& principal, const Json& params) {
     const auto contact = store.add_contact(session, target, current_time());
     require(contact);
     auto result = Json::object();
-    result["contact"] = profile_json(*contact);
+    result.set("contact", profile_json(*contact));
     return result;
 }
 
@@ -885,15 +879,15 @@ Json list_account_devices(Store& store, const Principal& principal, const Json& 
     Json entries = Json::array();
     for (const auto& device : *devices) {
         auto entry = Json::object();
-        entry["device_id"] = encode_id(device.id);
-        entry["name"] = device.name;
-        entry["created_at"] = device.created_at;
-        entry["last_seen"] = device.last_seen;
-        entry["revoked"] = device.revoked;
-        entries.push_back(std::move(entry));
+        entry.set("device_id", encode_id(device.id));
+        entry.set("name", device.name);
+        entry.set("created_at", device.created_at);
+        entry.set("last_seen", device.last_seen);
+        entry.set("revoked", device.revoked);
+        entries.push_back(entry);
     }
     auto result = Json::object();
-    result["devices"] = std::move(entries);
+    result.set("devices", entries);
     return result;
 }
 
@@ -975,7 +969,7 @@ Json send_message(Store& store, const Principal& principal, const Json& params,
     } else if ((type == "text/plain" || type == "application/json") &&
                !params.contains("payload_base64")) {
         payload = text_field(params, "text");
-        if (type == "text/plain" && !LString::valid_utf8(payload)) {
+        if (type == "text/plain" && !valid_utf8(payload)) {
             throw InvalidParams{};
         }
         if (type == "application/json") {
@@ -993,8 +987,8 @@ Json send_message(Store& store, const Principal& principal, const Json& params,
         hub.hint(conversation, result->seq);
     }
     auto reply = Json::object();
-    reply["seq"] = std::to_string(result->seq);
-    reply["replayed"] = result->replayed;
+    reply.set("seq", std::to_string(result->seq));
+    reply.set("replayed", result->replayed);
     return reply;
 }
 
@@ -1011,40 +1005,40 @@ Json read_events(Store& store, const Principal& principal, const Json& params, s
     for (const auto& event : page->events) {
         const auto bytes = 4 * ((event.payload.size() + 2) / 3) + kEventMetadataBytes;
         if (bytes > budget) {
-            if (events.json_size() == 0) {
+            if (events.size() == 0) {
                 throw from_failure(Failure{Error::PayloadTooLarge, std::nullopt});
             }
             break;
         }
         budget -= bytes;
         auto item = Json::object();
-        item["seq"] = std::to_string(event.seq);
-        item["device_id"] = encode_id(event.sender_device);
-        item["account_id"] = encode_id(event.sender_account);
-        item["username"] = event.username;
-        item["display_name"] = event.display_name;
-        item["client_message_id"] = encode_id(event.client_message_id);
-        item["type"] = event.kind == EventKind::MlsCommit ? "event.mls_commit" : "event.message";
-        item["profile"] = "host";
-        item["created_at"] = event.created_at;
+        item.set("seq", std::to_string(event.seq));
+        item.set("device_id", encode_id(event.sender_device));
+        item.set("account_id", encode_id(event.sender_account));
+        item.set("username", event.username);
+        item.set("display_name", event.display_name);
+        item.set("client_message_id", encode_id(event.client_message_id));
+        item.set("type", event.kind == EventKind::MlsCommit ? "event.mls_commit" : "event.message");
+        item.set("profile", "host");
+        item.set("created_at", event.created_at);
         if (const auto* mls = std::get_if<MlsMessage>(&event.format)) {
-            item["profile"] = "mls";
-            item["group_instance_id"] = encode_id(mls->group_instance);
-            item["epoch"] = std::to_string(mls->epoch);
+            item.set("profile", "mls");
+            item.set("group_instance_id", encode_id(mls->group_instance));
+            item.set("epoch", std::to_string(mls->epoch));
         }
         const auto type = content_type(event.format);
         if (type.empty()) {
             throw RpcError{-32603, "Internal error"};
         }
-        item["content_type"] = std::string(type);
-        item["payload_base64"] = encode_base64(event.payload);
-        events.push_back(std::move(item));
+        item.set("content_type", std::string(type));
+        item.set("payload_base64", encode_base64(event.payload));
+        events.push_back(item);
         next = event.seq;
     }
     auto result = Json::object();
-    result["up_to"] = std::to_string(page->up_to);
-    result["next_after"] = std::to_string(next);
-    result["events"] = std::move(events);
+    result.set("up_to", std::to_string(page->up_to));
+    result.set("next_after", std::to_string(next));
+    result.set("events", events);
     return result;
 }
 
@@ -1059,10 +1053,10 @@ Json list_conversations(Store& store, const Principal& principal, const Json& pa
         entries.push_back(summary_json(item));
     }
     auto result = Json::object();
-    result["conversations"] = std::move(entries);
-    result["next_after"] = nullptr;
+    result.set("conversations", entries);
+    result.set("next_after", nullptr);
     if (page->next_after) {
-        result["next_after"] = encode_id(*page->next_after);
+        result.set("next_after", encode_id(*page->next_after));
     }
     return result;
 }
@@ -1078,16 +1072,16 @@ Json dispatch(Store& store, const Config& config, const Principal& principal,
     }
     if (method == "auth.providers") {
         auto settings = Json::object();
-        settings["email"] = true;
+        settings.set("email", true);
         if (config.passkey) {
-            settings["passkey_origin"] = config.passkey->origin;
+            settings.set("passkey_origin", config.passkey->origin);
         }
         if (config.github) {
             auto github = Json::object();
-            github["authorize_url"] = config.github->origin + "/login/oauth/authorize";
-            github["client_id"] = config.github->client_id;
-            github["redirect_uri"] = config.github->redirect_uri;
-            settings["github"] = std::move(github);
+            github.set("authorize_url", config.github->origin + "/login/oauth/authorize");
+            github.set("client_id", config.github->client_id);
+            github.set("redirect_uri", config.github->redirect_uri);
+            settings.set("github", github);
         }
         return settings;
     }
@@ -1152,9 +1146,9 @@ Json dispatch(Store& store, const Config& config, const Principal& principal,
         const auto methods = store.login_methods(session);
         require(methods);
         auto result = Json::object();
-        result["email"] = methods->email;
-        result["github_handle"] = methods->github_handle;
-        result["has_password"] = methods->has_password;
+        result.set("email", methods->email);
+        result.set("github_handle", methods->github_handle);
+        result.set("has_password", methods->has_password);
         return result;
     }
     if (method == "conversation.read") {
@@ -1167,7 +1161,7 @@ Json dispatch(Store& store, const Config& config, const Principal& principal,
             hub.read_progress(session.account, session.device);
         }
         auto result = Json::object();
-        result["read_seq"] = std::to_string(position->seq);
+        result.set("read_seq", std::to_string(position->seq));
         return result;
     }
     if (method == "account.refresh") {
@@ -1183,12 +1177,12 @@ Json dispatch(Store& store, const Config& config, const Principal& principal,
         const auto& session = *principal.session;
         require(store.check_session(session));
         auto result = Json::object();
-        result["generation"] = encode_id(session.generation);
-        result["account"] = encode_id(session.account);
-        result["device"] = encode_id(session.device);
+        result.set("generation", encode_id(session.generation));
+        result.set("account", encode_id(session.account));
+        result.set("device", encode_id(session.device));
         if (principal.account_session) {
-            result["username"] = principal.username;
-            result["display_name"] = principal.display_name;
+            result.set("username", principal.username);
+            result.set("display_name", principal.display_name);
         }
         return result;
     }
@@ -1285,20 +1279,20 @@ Json dispatch(Store& store, const Config& config, const Principal& principal,
 
 Json envelope(const Json& id) {
     auto result = Json::object();
-    result["jsonrpc"] = "2.0";
-    result["id"] = id;
+    result.set("jsonrpc", "2.0");
+    result.set("id", id);
     return result;
 }
 
 Json error_response(const Json& id, const RpcError& error) {
     auto detail = Json::object();
-    detail["code"] = error.code;
-    detail["message"] = std::string(error.message);
+    detail.set("code", error.code);
+    detail.set("message", std::string(error.message));
     if (!error.data.is_null()) {
-        detail["data"] = error.data;
+        detail.set("data", error.data);
     }
     auto result = envelope(id);
-    result["error"] = std::move(detail);
+    result.set("error", detail);
     return result;
 }
 
@@ -1338,7 +1332,7 @@ Json handle_request(Store& store, const Config& config, const Principal& princip
         auto result = invoke();
         if (!notification) {
             auto response = envelope(id);
-            response["result"] = std::move(result);
+            response.set("result", result);
             return response;
         }
     } catch (const InvalidParams&) {
@@ -1378,24 +1372,23 @@ RpcReply handle_rpc(Store& store, const Config& config, std::string_view token,
                                              hub, rate, false, password, limited);
         return {response.is_null() ? std::nullopt : std::optional(response.dump()), limited};
     }
-    if (request->json_size() == 0) {
+    if (request->size() == 0) {
         return {error_response(nullptr, {-32600, "Invalid Request"}).dump()};
     }
-    if (request->json_size() > kBatchLimit) {
+    if (request->size() > kBatchLimit) {
         return {error_response(nullptr, {-32013, "Batch limit exceeded"}).dump()};
     }
     const auto budget =
-        (kRpcResponseBytes - kRpcRequestBytes) / request->json_size() - kEnvelopeBytes;
+        (kRpcResponseBytes - kRpcRequestBytes) / request->size() - kEnvelopeBytes;
     Json responses = Json::array();
-    const auto& batch = *request;
-    for (std::size_t index = 0; index < batch.json_size(); ++index) {
-        auto response = handle_request(store, config, principal, batch[index], budget, hub, rate,
-                                       true, nullptr, limited);
+    for (const auto& item : request->elements()) {
+        auto response = handle_request(store, config, principal, item, budget, hub, rate, true,
+                                       nullptr, limited);
         if (!response.is_null()) {
-            responses.push_back(std::move(response));
+            responses.push_back(response);
         }
     }
-    return {responses.json_size() == 0 ? std::nullopt : std::optional(responses.dump())};
+    return {responses.size() == 0 ? std::nullopt : std::optional(responses.dump())};
 }
 
 } // namespace lim::server

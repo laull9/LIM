@@ -1,16 +1,18 @@
 module;
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
-#include <LJson.hpp>
-#include <LString.hpp>
 
 export module lim.server.binary;
+import lim.server.encoding;
+import lim.server.json;
 import lim.frame;
 import lim.server.config;
 import lim.server.contract;
@@ -86,23 +88,23 @@ void append_size(std::string& out, std::uint32_t size) {
 
 Json event_header(const Event& event, Id conversation, Id generation) {
     auto header = Json::object();
-    header["v"] = 1;
-    header["type"] = event.kind == EventKind::MlsCommit ? "event.mls_commit" : "event.message";
-    header["recovery_generation"] = encode_id(generation);
-    header["conversation_id"] = encode_id(conversation);
-    header["conversation_seq"] = std::to_string(event.seq);
-    header["device_id"] = encode_id(event.sender_device);
-    header["account_id"] = encode_id(event.sender_account);
-    header["client_message_id"] = encode_id(event.client_message_id);
-    header["username"] = event.username;
-    header["display_name"] = event.display_name;
-    header["created_at"] = event.created_at;
-    header["profile"] = "host";
-    header["content_type"] = std::string(content_type(event.format));
+    header.set("v", 1);
+    header.set("type", event.kind == EventKind::MlsCommit ? "event.mls_commit" : "event.message");
+    header.set("recovery_generation", encode_id(generation));
+    header.set("conversation_id", encode_id(conversation));
+    header.set("conversation_seq", std::to_string(event.seq));
+    header.set("device_id", encode_id(event.sender_device));
+    header.set("account_id", encode_id(event.sender_account));
+    header.set("client_message_id", encode_id(event.client_message_id));
+    header.set("username", event.username);
+    header.set("display_name", event.display_name);
+    header.set("created_at", event.created_at);
+    header.set("profile", "host");
+    header.set("content_type", std::string(content_type(event.format)));
     if (const auto* mls = std::get_if<MlsMessage>(&event.format)) {
-        header["profile"] = "mls";
-        header["group_instance_id"] = encode_id(mls->group_instance);
-        header["epoch"] = std::to_string(mls->epoch);
+        header.set("profile", "mls");
+        header.set("group_instance_id", encode_id(mls->group_instance));
+        header.set("epoch", std::to_string(mls->epoch));
     }
     return header;
 }
@@ -112,20 +114,20 @@ Json event_header(const Event& event, Id conversation, Id generation) {
 WireReply wire_error(Failure failure, std::string_view request_id) {
     const auto info = failure_info(failure.code);
     auto body = Json::object();
-    body["code"] = std::string(info.name);
-    body["request_id"] = std::string(request_id);
-    body["retryable"] = info.retryable;
+    body.set("code", std::string(info.name));
+    body.set("request_id", std::string(request_id));
+    body.set("retryable", info.retryable);
     if (failure.sequence) {
-        body["sequence"] = std::to_string(*failure.sequence);
+        body.set("sequence", std::to_string(*failure.sequence));
     }
     return {info.http, body.dump()};
 }
 
 WireReply wire_rate_limited(std::string_view request_id) {
     auto body = Json::object();
-    body["code"] = "rate_limited";
-    body["request_id"] = std::string(request_id);
-    body["retryable"] = true;
+    body.set("code", "rate_limited");
+    body.set("request_id", std::string(request_id));
+    body.set("retryable", true);
     return {429, body.dump()};
 }
 
@@ -151,7 +153,7 @@ WireReply append_record(Store& store, const Config& config, std::string_view tok
     const auto generation = parse_id(get_text(*header, "recovery_generation"));
     const auto room = parse_id(get_text(*header, "conversation_id"));
     const auto key = parse_id(get_text(*header, "client_message_id"));
-    if (!header->contains("v") || (*header)["v"] != 1 ||
+    if (!(*header)["v"].equals_number(1) ||
         get_text(*header, "type") != "message.send" || !generation || room != conversation ||
         !key || *key == Id{} || (header_generation && header_generation != generation)) {
         return error(Error::InvalidArgument, request_id);
@@ -183,7 +185,7 @@ WireReply append_record(Store& store, const Config& config, std::string_view tok
     } else if (profile == "host") {
         const auto host = host_content(type);
         if (!host || payload.empty() ||
-            (*host == HostContent::Text && !LString::valid_utf8(payload)) ||
+            (*host == HostContent::Text && !valid_utf8(payload)) ||
             (*host == HostContent::Json && !parse_json(payload)) ||
             header->contains("group_instance_id") || header->contains("epoch")) {
             return error(Error::InvalidArgument, request_id);
@@ -200,13 +202,13 @@ WireReply append_record(Store& store, const Config& config, std::string_view tok
         hub.hint(conversation, receipt->seq);
     }
     auto reply = Json::object();
-    reply["v"] = 1;
-    reply["type"] = "message.accepted";
-    reply["request_id"] = request_id;
-    reply["recovery_generation"] = encode_id(session->generation);
-    reply["conversation_id"] = encode_id(conversation);
-    reply["conversation_seq"] = std::to_string(receipt->seq);
-    reply["replayed"] = receipt->replayed;
+    reply.set("v", 1);
+    reply.set("type", "message.accepted");
+    reply.set("request_id", request_id);
+    reply.set("recovery_generation", encode_id(session->generation));
+    reply.set("conversation_id", encode_id(conversation));
+    reply.set("conversation_seq", std::to_string(receipt->seq));
+    reply.set("replayed", receipt->replayed);
     return {200, reply.dump()};
 }
 
@@ -260,11 +262,11 @@ std::optional<WireReply> wait_for_events(Store& store, const Config& config, std
         return std::nullopt;
     }
     auto hint = Json::object();
-    hint["v"] = 1;
-    hint["type"] = "sync.hint";
-    hint["conversation_id"] = encode_id(conversation);
-    hint["recovery_generation"] = encode_id(generation);
-    hint["up_to"] = std::to_string(summary->last_seq);
+    hint.set("v", 1);
+    hint.set("type", "sync.hint");
+    hint.set("conversation_id", encode_id(conversation));
+    hint.set("recovery_generation", encode_id(generation));
+    hint.set("up_to", std::to_string(summary->last_seq));
     return WireReply{200, hint.dump(), "application/json", summary->last_seq};
 }
 

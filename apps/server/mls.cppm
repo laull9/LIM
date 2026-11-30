@@ -1,6 +1,8 @@
 module;
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <span>
@@ -11,10 +13,11 @@ module;
 #include <utility>
 #include <vector>
 
-#include <LString.hpp>
 #include <openssl/evp.h>
 
 export module lim.server.mls;
+import lim.server.encoding;
+import lim.server.json;
 import lim.server.auth;
 import lim.server.binary;
 import lim.server.config;
@@ -99,24 +102,16 @@ std::span<const std::byte> byte_view(std::string_view value) {
 }
 
 std::string base64(std::span<const std::byte> value) {
-    return LString::base64_encode(
+    return base64_encode(
         std::string_view(reinterpret_cast<const char*>(value.data()), value.size()));
 }
 
 std::string base64_bytes(std::string_view encoded, std::size_t limit = kMessageBytes) {
-    if (encoded.empty() || encoded.size() % 4 != 0 || encoded.size() > 4 * ((limit + 2) / 3)) {
+    auto bytes = base64_decode(encoded, limit);
+    if (!bytes) {
         throw InvalidInput{};
     }
-    std::string bytes;
-    try {
-        bytes = LString::base64_decode(encoded);
-    } catch (const std::invalid_argument&) {
-        throw InvalidInput{};
-    }
-    if (bytes.empty() || bytes.size() > limit || base64(byte_view(bytes)) != encoded) {
-        throw InvalidInput{};
-    }
-    return bytes;
+    return std::move(*bytes);
 }
 
 std::vector<Id> ids(const Json& doc, const char* name, bool required = false) {
@@ -124,13 +119,13 @@ std::vector<Id> ids(const Json& doc, const char* name, bool required = false) {
         return {};
     }
     const auto array = field(doc, name);
-    if (!array.is_array() || array.json_size() > 1024 || (required && array.json_size() == 0)) {
+    if (!array.is_array() || array.size() > 1024 || (required && array.size() == 0)) {
         throw InvalidInput{};
     }
     std::vector<Id> result;
-    result.reserve(array.json_size());
-    for (std::size_t index = 0; index < array.json_size(); ++index) {
-        result.push_back(nonzero_id(array[index]));
+    result.reserve(array.size());
+    for (const auto& item : array.elements()) {
+        result.push_back(nonzero_id(item));
     }
     auto sorted = result;
     std::ranges::sort(sorted, {}, &Id::bytes);
@@ -151,13 +146,12 @@ Welcomes welcomes(const Json& doc) {
         return result;
     }
     const auto array = field(doc, "welcomes");
-    if (!array.is_array() || array.json_size() > 1024) {
+    if (!array.is_array() || array.size() > 1024) {
         throw InvalidInput{};
     }
-    result.bytes.reserve(array.json_size());
-    result.uploads.reserve(array.json_size());
-    for (std::size_t index = 0; index < array.json_size(); ++index) {
-        const auto item = array[index];
+    result.bytes.reserve(array.size());
+    result.uploads.reserve(array.size());
+    for (const auto& item : array.elements()) {
         result.bytes.push_back(base64_bytes(text(field(item, "welcome_base64")), kControlBytes));
         result.uploads.push_back(
             {nonzero_id(field(item, "device_id")), byte_view(result.bytes.back())});
@@ -212,40 +206,39 @@ WireReply get_identity(Store& store, const Session& session, Id account) {
     auto devices = Json::array();
     for (const auto& device : identity.devices) {
         auto item = Json::object();
-        item["device_id"] = encode_id(device.device);
-        item["signing_pub_base64"] = base64(device.signing_pub);
-        item["cert_base64"] = base64(device.cert_bytes);
-        item["version"] = device.version;
-        item["expires_at"] = device.expires_at;
-        item["revoked"] = device.revoked;
-        devices.push_back(std::move(item));
+        item.set("device_id", encode_id(device.device));
+        item.set("signing_pub_base64", base64(device.signing_pub));
+        item.set("cert_base64", base64(device.cert_bytes));
+        item.set("version", device.version);
+        item.set("expires_at", device.expires_at);
+        item.set("revoked", device.revoked);
+        devices.push_back(item);
     }
     auto result = Json::object();
-    result["account_id"] = encode_id(identity.account);
-    result["identity_pub_base64"] = base64(identity.identity_pub);
-    result["devices"] = std::move(devices);
+    result.set("account_id", encode_id(identity.account));
+    result.set("identity_pub_base64", base64(identity.identity_pub));
+    result.set("devices", devices);
     return json_reply(result);
 }
 
 WireReply upload_packages(Store& store, const Session& session, const Json& body) {
     const auto array = field(body, "packages");
-    if (!array.is_array() || array.json_size() > 64) {
+    if (!array.is_array() || array.size() > 64) {
         throw InvalidInput{};
     }
     std::vector<std::string> bytes;
     std::vector<KeyPackageUpload> packages;
-    bytes.reserve(array.json_size());
-    packages.reserve(array.json_size());
-    for (std::size_t index = 0; index < array.json_size(); ++index) {
-        const auto item = array[index];
+    bytes.reserve(array.size());
+    packages.reserve(array.size());
+    for (const auto& item : array.elements()) {
         bytes.push_back(base64_bytes(text(field(item, "package_base64"))));
         packages.push_back({nonzero_id(field(item, "id")), integer(field(item, "cipher_suite")),
                             byte_view(bytes.back()), integer(field(item, "expires_at"))});
     }
     const auto counts = checked(store.upload_key_packages(session, packages, current_time()));
     auto result = Json::object();
-    result["uploaded"] = counts.uploaded;
-    result["available"] = counts.available;
+    result.set("uploaded", counts.uploaded);
+    result.set("available", counts.available);
     return json_reply(result);
 }
 
@@ -255,15 +248,15 @@ WireReply claim_packages(Store& store, const Session& session, const Json& body)
     auto entries = Json::array();
     for (const auto& package : packages) {
         auto item = Json::object();
-        item["id"] = encode_id(package.id);
-        item["account_id"] = encode_id(package.account);
-        item["device_id"] = encode_id(package.device);
-        item["cipher_suite"] = package.cipher_suite;
-        item["package_base64"] = base64(package.package_bytes);
-        entries.push_back(std::move(item));
+        item.set("id", encode_id(package.id));
+        item.set("account_id", encode_id(package.account));
+        item.set("device_id", encode_id(package.device));
+        item.set("cipher_suite", package.cipher_suite);
+        item.set("package_base64", base64(package.package_bytes));
+        entries.push_back(item);
     }
     auto result = Json::object();
-    result["packages"] = std::move(entries);
+    result.set("packages", entries);
     return json_reply(result);
 }
 
@@ -277,7 +270,7 @@ WireReply create_conversation(Store& store, const Session& session, const Json& 
     const auto profile = body.contains("profile") ? text(body["profile"]) : "mls";
     const auto title = body.contains("title") ? text(body["title"]) : std::string{};
     const bool direct = targets.size() == 1;
-    if (title.size() > 64 || title.find('\0') != title.npos || !LString::valid_utf8(title) ||
+    if (title.size() > 64 || title.find('\0') != title.npos || !valid_utf8(title) ||
         (profile == "host" && !direct && title.empty())) {
         throw InvalidInput{};
     }
@@ -343,10 +336,10 @@ WireReply commit(Store& store, const Session& session, Id room, const Json& body
         }
     }
     auto result = Json::object();
-    result["seq"] = std::to_string(receipt.seq);
-    result["epoch"] = std::to_string(epoch + 1);
-    result["rekey_required"] = receipt.rekey_required;
-    result["replayed"] = receipt.replayed;
+    result.set("seq", std::to_string(receipt.seq));
+    result.set("epoch", std::to_string(epoch + 1));
+    result.set("rekey_required", receipt.rekey_required);
+    result.set("replayed", receipt.replayed);
     return json_reply(result);
 }
 
@@ -355,14 +348,14 @@ WireReply get_welcomes(Store& store, const Session& session, Id conversation) {
     auto entries = Json::array();
     for (const auto& welcome : rows) {
         auto item = Json::object();
-        item["epoch"] = std::to_string(welcome.epoch);
-        item["join_seq"] = std::to_string(welcome.join_seq);
-        item["group_instance_id"] = encode_id(welcome.group_instance_id);
-        item["welcome_base64"] = base64(welcome.welcome_bytes);
-        entries.push_back(std::move(item));
+        item.set("epoch", std::to_string(welcome.epoch));
+        item.set("join_seq", std::to_string(welcome.join_seq));
+        item.set("group_instance_id", encode_id(welcome.group_instance_id));
+        item.set("welcome_base64", base64(welcome.welcome_bytes));
+        entries.push_back(item);
     }
     auto result = Json::object();
-    result["welcomes"] = std::move(entries);
+    result.set("welcomes", entries);
     return json_reply(result);
 }
 
@@ -377,8 +370,8 @@ WireReply catalog(Store& store, const Session& session) {
         cursor = page.next_after;
     } while (cursor);
     auto result = Json::object();
-    result["conversations"] = std::move(entries);
-    result["catalog_cursor"] = "0";
+    result.set("conversations", entries);
+    result.set("catalog_cursor", "0");
     return json_reply(result);
 }
 

@@ -3,6 +3,7 @@
 #include <charconv>
 #include <map>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -11,9 +12,9 @@
 
 #define CINATRA_LOG_INFO cinatra::NULL_LOGGER
 #define CINATRA_LOG_DEBUG cinatra::NULL_LOGGER
-#include <pkgs/cinatra/asio/streambuf.hpp>
-#include <pkgs/cinatra/cinatra/coro_http_request.hpp>
-#include <pkgs/cinatra/cinatra/ylt/coro_io/coro_io.hpp>
+#include <asio/streambuf.hpp>
+#include <cinatra/coro_http_request.hpp>
+#include <cinatra/ylt/coro_io/coro_io.hpp>
 
 namespace lim::server_detail {
 
@@ -131,8 +132,23 @@ async_read_until(asio::ip::tcp::socket& socket, asio::streambuf& buffer,
 // The LIM route owns the handshake so it can authorize Origin and select lim.v1 first.
 #define http_parser ::lim::server_detail::HttpParser
 #define is_upgrade() get_method().empty()
-#include <pkgs/cinatra/cinatra/coro_http_connection.hpp>
+#include <cinatra/coro_http_connection.hpp>
 #undef is_upgrade
 #undef http_parser
 
-#include <LWeb.hpp>
+#include <cinatra/coro_http_server.hpp>
+
+namespace lim::server {
+
+using Request = cinatra::coro_http_request;
+using Response = cinatra::coro_http_response;
+using Status = cinatra::status_type;
+
+template <typename T = void> using Task = async_simple::coro::Lazy<T>;
+
+inline std::string_view path_param(const Request& request, const char* name) {
+    const auto found = request.params_.find(name);
+    return found == request.params_.end() ? std::string_view{} : found->second;
+}
+
+} // namespace lim::server

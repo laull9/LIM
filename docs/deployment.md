@@ -50,7 +50,6 @@ chat.example.com {
 ## 从源码构建
 
 ```sh
-git submodule update --init --recursive
 docker build -t lim:local .
 python3 -B tests/integration/run_container.py lim:local
 ```

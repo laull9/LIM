@@ -1,6 +1,7 @@
 module;
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -14,6 +15,7 @@ module;
 #include <vector>
 
 export module lim.server.hub;
+import lim.server.json;
 import lim.server.config;
 import lim.storage;
 
@@ -44,10 +46,10 @@ inline constexpr std::size_t kCallFrameBytes = 32 * 1024;
 
 inline Json call_frame(CallKey key, std::string_view type) {
     auto frame = Json::object();
-    frame["v"] = 1;
-    frame["type"] = std::string(type);
-    frame["call_id"] = encode_id(key.id);
-    frame["conversation_id"] = encode_id(key.conversation);
+    frame.set("v", 1);
+    frame.set("type", std::string(type));
+    frame.set("call_id", encode_id(key.id));
+    frame.set("conversation_id", encode_id(key.conversation));
     return frame;
 }
 
@@ -197,7 +199,7 @@ class NotificationHub {
             call->answered_device = sender.device;
             signal_watch(call->caller_conn_id, frame);
             auto answered = call_frame(key, "call.answered_elsewhere");
-            answered["accepted_by_device"] = encode_id(sender.device);
+            answered.set("accepted_by_device", encode_id(sender.device));
             signal_account(call->callee, answered.dump(), watch);
             break;
         }
@@ -404,7 +406,7 @@ class NotificationHub {
 
     static std::string reason_frame(CallKey key, std::string_view type, std::string_view reason) {
         auto frame = call_frame(key, type);
-        frame["reason"] = std::string(reason);
+        frame.set("reason", std::string(reason));
         return frame.dump();
     }
 

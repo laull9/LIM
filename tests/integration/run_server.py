@@ -1542,6 +1542,7 @@ def run_server(test, directory, backend, env=None, conninfo=None, *, execute_sql
             client.close()
             error(client.raw(b"{"), -32700)
             error(client.raw(b'{"jsonrpc":"2.0","method":"session.info","method":"bad"}'), -32700)
+            error(client.raw(b"[" * 33 + b"0" + b"]" * 33), -32700)
             error(client.rpc([]), -32600)
             error(client.rpc({"jsonrpc": "1.0", "method": "test", "id": True}), -32600)
             error(client.rpc(call("session.info")), -32001)
@@ -1573,6 +1574,10 @@ def run_server(test, directory, backend, env=None, conninfo=None, *, execute_sql
             binary = call("message.send", {**common, "client_message_id": KEY,
                                           "content_type": "application/octet-stream",
                                           "payload_base64": "AP8="})
+            for invalid_base64 in ("AP9=", "AP8", "A_8=", "AP8=\n"):
+                malformed = {**binary, "params": {**binary["params"],
+                                                   "payload_base64": invalid_base64}}
+                error(client.rpc(malformed, "bob"), -32602)
             del binary["id"]
             assert client.rpc([binary], "bob") is None
             requests = [history, {"jsonrpc": "2.0", "method": "unknown"}, 0,

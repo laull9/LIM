@@ -5,30 +5,30 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include <LJson.hpp>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 
 export module lim.server.config;
+import lim.server.json;
 import lim.server.auth;
 import lim.storage;
 
 export namespace lim::server {
 
-using Json = LJson::Json;
 using Digest = std::array<unsigned char, 32>;
 
 struct Device {
@@ -84,8 +84,6 @@ struct Principal {
     std::optional<Sequence> access_expires;
 };
 
-[[nodiscard]] std::optional<Json> parse_json(std::string_view input);
-[[nodiscard]] std::optional<Sequence> json_integer(const Json& value);
 [[nodiscard]] std::optional<Id> parse_id(std::string_view input);
 [[nodiscard]] std::string encode_id(Id id);
 [[nodiscard]] Config load_config(const std::filesystem::path& path);
@@ -101,7 +99,6 @@ namespace {
 
 constexpr std::size_t kConfigBytes = 128 * 1024;
 constexpr std::size_t kDeviceLimit = 256;
-constexpr std::size_t kJsonDepth = 32;
 constexpr std::string_view kHex = "0123456789abcdef";
 
 std::optional<unsigned char> hex_byte(char first, char second) {
@@ -163,8 +160,7 @@ std::vector<std::string> rtc_urls(const Json& rtc, const char* key, std::string_
         throw std::runtime_error(std::string("expected URL array in rtc.") + key);
     }
     std::vector<std::string> result;
-    for (std::size_t index = 0; index < urls.json_size(); ++index) {
-        const auto item = urls[index];
+    for (const auto& item : urls.elements()) {
         if (!item.is_string()) {
             throw std::runtime_error(std::string("expected URL string in rtc.") + key);
         }
@@ -245,54 +241,7 @@ RtcConfig rtc_config(const Json& rtc) {
     return result;
 }
 
-struct FreeJson {
-    void operator()(yyjson_doc* doc) const noexcept { yyjson_doc_free(doc); }
-};
-
-bool valid_tree(yyjson_val* node, std::size_t depth) {
-    if (depth > kJsonDepth) {
-        return false;
-    }
-    if (yyjson_is_obj(node)) {
-        std::unordered_set<std::string_view> keys;
-        auto fields = yyjson_obj_iter_with(node);
-        while (auto* key = yyjson_obj_iter_next(&fields)) {
-            const std::string_view name(yyjson_get_str(key), yyjson_get_len(key));
-            if (!keys.insert(name).second || !valid_tree(yyjson_obj_iter_get_val(key), depth + 1)) {
-                return false;
-            }
-        }
-    } else if (yyjson_is_arr(node)) {
-        auto values = yyjson_arr_iter_with(node);
-        while (auto* value = yyjson_arr_iter_next(&values)) {
-            if (!valid_tree(value, depth + 1)) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
 } // namespace
-
-std::optional<Json> parse_json(std::string_view input) {
-    std::unique_ptr<yyjson_doc, FreeJson> parsed(yyjson_read(input.data(), input.size(), 0));
-    if (!parsed || !valid_tree(yyjson_doc_get_root(parsed.get()), 0)) {
-        return std::nullopt;
-    }
-    return Json(parsed.get());
-}
-
-std::optional<Sequence> json_integer(const Json& value) {
-    if (!value.is_number()) {
-        return std::nullopt;
-    }
-    const auto raw = value.dump();
-    Sequence result = 0;
-    const auto* end = raw.data() + raw.size();
-    const auto [next, ec] = std::from_chars(raw.data(), end, result);
-    return ec == std::errc{} && next == end && result >= 0 ? std::optional(result) : std::nullopt;
-}
 
 std::optional<Id> parse_id(std::string_view input) {
     if (input.size() != 36) {
@@ -357,11 +306,11 @@ Config load_config(const std::filesystem::path& path) {
 
     if (doc.contains("allowed_origins")) {
         const auto origins = doc["allowed_origins"];
-        if (!origins.is_array() || origins.json_size() > 32) {
+        if (!origins.is_array() || origins.size() > 32) {
             throw std::runtime_error("allowed_origins must contain at most 32 origins");
         }
-        for (std::size_t index = 0; index < origins.json_size(); ++index) {
-            const auto origin = origins[index].as_string();
+        for (const auto& item : origins.elements()) {
+            const auto origin = item.as_string();
             if ((!origin.starts_with("http://") && !origin.starts_with("https://")) ||
                 origin.find_first_of("/?#@ \t\r\n", origin.find("://") + 3) != origin.npos ||
                 origin.ends_with("://")) {
@@ -435,11 +384,10 @@ Config load_config(const std::filesystem::path& path) {
         throw std::runtime_error("missing config devices array");
     }
     const auto devices = doc["devices"];
-    if (!devices.is_array() || devices.json_size() > kDeviceLimit) {
+    if (!devices.is_array() || devices.size() > kDeviceLimit) {
         throw std::runtime_error("devices must be an array of at most 256 records");
     }
-    for (std::size_t index = 0; index < devices.json_size(); ++index) {
-        const auto entry = devices[index];
+    for (const auto& entry : devices.elements()) {
         const Session session{id_field(entry, "account"), id_field(entry, "device"),
                               config.generation, id_field(entry, "credential")};
         const auto digest = digest_field(entry, "token_sha256");

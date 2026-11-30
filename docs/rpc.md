@@ -6,10 +6,9 @@
 
 ## 启动
 
-先初始化仓库固定版本的 LTool 子模块。除 SQLite 和 libpq 外，服务需要 pkg-config 可识别的 OpenSSL 3.0+ `libcrypto`。HTTP 使用 LTool 的 LWeb 和它自带的 standalone Asio，JSON 使用 LJson，二进制转换使用 LString。OpenSSL 用于 CSPRNG、scrypt 密码哈希、令牌摘要和常量时间比较。
+依赖与编译器要求见 [构建与测试](../README.md#构建与测试)。HTTP 由 LIM 的路由层和 Cinatra 提供，网络 I/O 使用 standalone Asio，JSON 使用 yyjson。OpenSSL 提供 CSPRNG、scrypt 密码哈希、令牌摘要、常量时间比较及 Base64 编解码。
 
 ```sh
-git submodule update --init inc/ltool
 xmake build lim-server
 xmake run lim-server --config /absolute/path/lim.json
 ```
@@ -118,7 +117,7 @@ SQLite 路径以配置文件所在目录为基准。PostgreSQL 改用 `{"backend
 
 标准 JSON-RPC 错误码包含解析失败 `-32700`、无效请求 `-32600`、未知方法 `-32601`、无效参数 `-32602` 和内部错误 `-32603`。业务错误放在 `-32000` 至 `-32099`，结构化字段可提供 `data.name`、`data.retryable` 和 `data.sequence`。设备凭据与账号由服务端配置解析，提交和补齐的权限由数据库事务复查。
 
-当前限制为 8 KiB 请求头、512 KiB HTTP 正文、16 个调用一批和 2 MiB RPC 响应。慢请求由 LWeb 连接超时回收，服务最多同时容纳四个入队或正在回包的 RPC/就绪检查。大页提前停止在可续读的游标处。服务收到 SIGINT/SIGTERM 时关闭连接，已提交的发送仍可用同键重试。
+当前限制为 8 KiB 请求头、512 KiB HTTP 正文、16 个调用一批和 2 MiB RPC 响应。HTTP 连接超时回收慢请求，服务最多同时容纳四个入队或正在回包的 RPC/就绪检查。大页提前停止在可续读的游标处。服务收到 SIGINT/SIGTERM 时关闭连接，已提交的发送仍可用同键重试。
 
 ## JSON-RPC 与 gRPC 的数据开销
 

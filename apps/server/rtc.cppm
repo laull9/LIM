@@ -1,5 +1,6 @@
 module;
 #include <array>
+#include <expected>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -7,11 +8,12 @@ module;
 #include <utility>
 #include <vector>
 
-#include <LString.hpp>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 
 export module lim.server.rtc;
+import lim.server.encoding;
+import lim.server.json;
 import lim.server.auth;
 import lim.server.binary;
 import lim.server.config;
@@ -32,7 +34,7 @@ Json server_urls(const std::vector<std::string>& urls) {
     for (const auto& url : urls) {
         list.push_back(url);
     }
-    server["urls"] = std::move(list);
+    server.set("urls", list);
     return server;
 }
 
@@ -45,7 +47,7 @@ std::string turn_credential(std::string_view secret, std::string_view username) 
         size != digest.size()) {
         throw std::runtime_error("cannot sign TURN credential");
     }
-    return LString::base64_encode(
+    return base64_encode(
         std::string_view(reinterpret_cast<const char*>(digest.data()), digest.size()));
 }
 
@@ -65,13 +67,13 @@ WireReply ice_servers(Store& store, const Config& config, std::string_view token
         auto turn = server_urls(rtc.turn_urls);
         const auto username = std::to_string(current_time() + rtc.turn_ttl_seconds) + ":" +
                               encode_id(principal->session->account).substr(0, 8);
-        turn["username"] = username;
-        turn["credential"] = turn_credential(rtc.turn_shared_secret, username);
-        servers.push_back(std::move(turn));
+        turn.set("username", username);
+        turn.set("credential", turn_credential(rtc.turn_shared_secret, username));
+        servers.push_back(turn);
     }
     auto payload = Json::object();
-    payload["ice_servers"] = std::move(servers);
-    payload["ttl_seconds"] = rtc.turn_ttl_seconds;
+    payload.set("ice_servers", servers);
+    payload.set("ttl_seconds", rtc.turn_ttl_seconds);
     return {200, payload.dump()};
 }
 

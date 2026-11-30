@@ -17,6 +17,7 @@ module;
 #include <openssl/x509.h>
 
 export module lim.server.passkey;
+import lim.server.json;
 import lim.server.config;
 import lim.storage;
 
@@ -115,7 +116,7 @@ std::optional<std::string> passkey_challenge(const PasskeyConfig& config,
         !doc->contains("challenge") || !(*doc)["challenge"].is_string() ||
         (*doc)["type"] != (registration ? "webauthn.create" : "webauthn.get") ||
         (*doc)["origin"] != config.origin ||
-        (doc->contains("crossOrigin") && (*doc)["crossOrigin"] != false) ||
+        (doc->contains("crossOrigin") && !(*doc)["crossOrigin"].equals_boolean(false)) ||
         doc->contains("topOrigin")) {
         return std::nullopt;
     }
