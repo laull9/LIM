@@ -3,6 +3,7 @@ module;
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <ranges>

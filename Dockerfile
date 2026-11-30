@@ -28,7 +28,7 @@ COPY apps/ apps/
 COPY src/ src/
 COPY inc/ltool/ inc/ltool/
 COPY scripts/xmake/ scripts/xmake/
-COPY tests/xmake.lua tests/
+COPY tests/ tests/
 RUN xmake f -y -m release --toolchain=clang --bin=/usr/lib/llvm-20/bin --runtimes=c++_shared -o /build/out \
     && xmake build -y lim-server \
     && install -Dm755 "$(find /build/out -type f -name lim-server)" /out/lim-server \

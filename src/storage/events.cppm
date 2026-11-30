@@ -6,6 +6,7 @@ module;
 #include <optional>
 #include <ranges>
 #include <span>
+#include <string>
 #include <variant>
 
 module lim.storage;

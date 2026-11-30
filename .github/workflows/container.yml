@@ -51,7 +51,9 @@ jobs:
           cache-from: type=gha,scope=lim-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=lim-${{ matrix.arch }}
       - name: Check browser routes, RPC, WebSocket and volume persistence
-        run: python3 -B tests/integration/run_container.py lim:ci
+        run: |
+          docker compose config -q
+          python3 -B tests/integration/run_container.py lim:ci
       - uses: docker/login-action@v3
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         with:
