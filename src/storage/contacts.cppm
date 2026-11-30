@@ -1,11 +1,14 @@
 module;
 #include <cstddef>
 #include <expected>
+#include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 module lim.storage;

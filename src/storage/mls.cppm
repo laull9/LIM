@@ -3,11 +3,14 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <initializer_list>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 module lim.storage;

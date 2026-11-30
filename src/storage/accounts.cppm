@@ -1,9 +1,14 @@
 module;
 #include <algorithm>
 #include <expected>
+#include <initializer_list>
+#include <memory>
+#include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 module lim.storage;

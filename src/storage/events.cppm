@@ -2,7 +2,9 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <expected>
+#include <initializer_list>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <span>

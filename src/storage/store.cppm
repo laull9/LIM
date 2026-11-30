@@ -4,6 +4,7 @@ module;
 #include <cstddef>
 #include <expected>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <ranges>

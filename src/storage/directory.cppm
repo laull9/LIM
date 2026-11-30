@@ -2,9 +2,13 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <expected>
+#include <initializer_list>
+#include <memory>
 #include <ranges>
 #include <span>
+#include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 module lim.storage;
