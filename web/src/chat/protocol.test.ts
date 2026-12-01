@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { LimClient, MAX_MEDIA_BYTES, packRecord, unpackEventPage } from './protocol'
+import { fromBase64, LimClient, MAX_MEDIA_BYTES, packRecord, toBase64, unpackEventPage } from './protocol'
 import type { EventHeader, SendRecord } from './protocol'
 
 const generation = crypto.randomUUID()
@@ -10,6 +10,15 @@ const token = 'a'.repeat(64)
 const signal = new AbortController().signal
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('decodes Base64 byte-for-byte with browser padding and whitespace rules', () => {
+  const bytes = Uint8Array.from({ length: 256 }, (_, i) => i)
+  expect(fromBase64(toBase64(bytes))).toEqual(bytes)
+  expect(fromBase64(' YQ\n')).toEqual(Uint8Array.of(97))
+  expect(fromBase64('')).toHaveLength(0)
+  expect(() => fromBase64('A')).toThrow()
+})
+
 const base = {
   v: 1, type: 'event.message', profile: 'host', content_type: 'text/plain',
   recovery_generation: generation, conversation_id: room, conversation_seq: '1',

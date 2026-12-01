@@ -5,7 +5,7 @@ import { signWithLabel } from 'ts-mls/crypto/signature.js'
 import { leafNodeTBSEncoder } from 'ts-mls/leafNode.js'
 import {
   acceptWelcome, canonical, certificateBytes, cipherSuite, clientConfig, createMlsGroup, encryptMessage, generateIdentity, generatePackage,
-  makeRotation, readCredential, receiveEvent, restoreState, serializeState,
+  makeRotation, readCredential, readWelcome, receiveEvent, restoreState, serializeState,
 } from './mls-crypto'
 import type { MlsRoute } from './mls-crypto'
 import { toBase64 } from './protocol'
@@ -33,7 +33,7 @@ describe('RFC 9420 MLS', () => {
     const room = id()
     const created = await createMlsGroup(alice, aliceIdentity, group, [bobPackage.publicPackage], config, '海风')
     expect(created.welcome).toBeDefined()
-    const joined = await acceptWelcome(created.welcome!, bobPackage, config)
+    const joined = await acceptWelcome(readWelcome(created.welcome!), bobPackage, config)
     expect(joined.title).toBe('海风')
     let a = restoreState(created.state, config)
     let b = restoreState(serializeState(joined.state), config)
@@ -76,7 +76,7 @@ it('rejects a removal without an authorized revocation and excludes the removed 
     ? root === localAlice.published.identity_pub_base64 : account === bob.account && root === localBob.published.identity_pub_base64)
   const group = id()
   const created = await createMlsGroup(alice, localAlice, group, [kb.publicPackage], config)
-  const b = (await acceptWelcome(created.welcome!, kb, config)).state
+  const b = (await acceptWelcome(readWelcome(created.welcome!), kb, config)).state
   const route = { generation, group, room: id(), device: alice.device, account: alice.account, id: id(), epoch: '1' }
   const rotation = await makeRotation(restoreState(created.state, config), route, [bob.device])
   await expect(receiveEvent(b, route, 'event.mls_commit', rotation.bytes)).rejects.toThrow()
@@ -114,7 +114,7 @@ it.each(['same account', 'another member', 'new member'] as const)(
     const route = { ...alice, group: id(), room: id(), id: id(), epoch: '1' }
     const title = '浮光海岸'
     const initial = await createMlsGroup(alice, localAlice, route.group, [kb.publicPackage], config, title)
-    const receiver = (await acceptWelcome(initial.welcome!, kb, config)).state
+    const receiver = (await acceptWelcome(readWelcome(initial.welcome!), kb, config)).state
     const intent: CommitIntent = [target === 'new member' ? [next.account] : [], [], [], [next.device]]
     const sender = restoreState(initial.state, config)
     const generated = await createCommit({ state: sender, cipherSuite: await cipherSuite() }, {
@@ -136,7 +136,7 @@ it.each(['same account', 'another member', 'new member'] as const)(
       target === 'same account' ? policy : { ...policy, deliveryIntent: intent })
     expect(applied.epoch).toBe('2')
     const welcome = encodeMlsMessage({ version: 'mls10', wireformat: 'mls_welcome', welcome: generated.welcome! })
-    const joined = await acceptWelcome(welcome, kn, config)
+    const joined = await acceptWelcome(readWelcome(welcome), kn, config)
     expect(joined.title).toBe(title)
     expect(joined.state.groupContext.epoch).toBe(2n)
   },
@@ -157,7 +157,8 @@ it.each([false, true])('checks that a referenced Update preserves its proposer i
   const packageForUpdate = replaced ? await generatePackage(impostor, localImpostor) : await generatePackage(bob, localBob)
   const route = { ...alice, group: id(), room: id(), id: id(), epoch: '1' }
   const initial = await createMlsGroup(alice, localAlice, route.group, [kb.publicPackage, kc.publicPackage], config)
-  const [b, c] = await Promise.all([acceptWelcome(initial.welcome!, kb, config), acceptWelcome(initial.welcome!, kc, config)])
+  const welcome = readWelcome(initial.welcome!)
+  const [b, c] = await Promise.all([acceptWelcome(welcome, kb, config), acceptWelcome(welcome, kc, config)])
   const cs = await cipherSuite()
   const tbs = { ...packageForUpdate.publicPackage.leafNode, leafNodeSource: 'update' as const,
     groupId: b.state.groupContext.groupId, leafIndex: b.state.privatePath.leafIndex }

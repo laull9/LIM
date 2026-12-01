@@ -53,7 +53,10 @@ export interface LocalIdentity {
   root?: CryptoKey
   signing: { signKey: Uint8Array; publicKey: Uint8Array }
   published: PublishedIdentity
-  packages: Record<string, { publicBytes: Uint8Array<ArrayBuffer>; privateKeys: PrivateKeyPackage; expiresAt: number; uploaded: boolean }>
+  packages: Record<string, {
+    publicBytes: Uint8Array<ArrayBuffer>; privateKeys: PrivateKeyPackage; expiresAt: number; uploaded: boolean
+    keyPackageRef?: string
+  }>
 }
 
 export interface MlsGroup {

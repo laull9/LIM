@@ -237,7 +237,7 @@ async function verifyEnrollment(browser, primary, issues, signInNewDevice = (pag
   await device.getByRole('status').getByText(/授权已导入/).waitFor()
   await button(primary, '同步会话授权').click()
   try {
-    await primary.getByText(/已发出加入邀请/).waitFor()
+    await dialog(primary).getByText('鲍勃 · 已发出加入邀请', { exact: true }).waitFor()
   } catch (error) {
     const status = await dialog(primary).getByText(/服务繁忙|无法|已在会话内|密钥|设备导入/).allTextContents()
     throw new Error(status.join('\n'), { cause: error })
@@ -250,6 +250,48 @@ async function verifyEnrollment(browser, primary, issues, signInNewDevice = (pag
   await device.locator('[data-read-seq]').getByText(message, { exact: true }).waitFor()
   if (testMedia) await verifyVisualMedia(primary, true)
   await device.close()
+}
+
+async function seedPreviousFingerprint(page, peer) {
+  const { account, device } = await auth(page)
+  await page.evaluate(({ scope, peer }) => new Promise((resolve, reject) => {
+    const open = indexedDB.open('lim-web')
+    open.onerror = () => reject(open.error)
+    open.onsuccess = () => {
+      const db = open.result
+      const tx = db.transaction('trustedContacts', 'readwrite')
+      tx.oncomplete = () => { db.close(); resolve() }
+      tx.onabort = () => { db.close(); reject(tx.error) }
+      tx.objectStore('trustedContacts').put({ key: `${scope}/${peer}`, scope, account: peer,
+        fingerprint: '0'.repeat(64), state: 'verified' })
+    }
+  }), { scope: `${account}/${device}`, peer })
+}
+
+async function verifyWelcomeTrust(sender, recipient) {
+  const owner = await auth(sender)
+  const response = await fetch(`${origin}/v1/accounts/${owner.account}/identity`, {
+    headers: { Authorization: `Bearer ${owner.access_token}`, 'LIM-Generation': owner.generation },
+  })
+  assert.ok(response.ok)
+  const { identity_pub_base64 } = await response.json()
+  const fingerprint = Buffer.from(await crypto.subtle.digest('SHA-256', Buffer.from(identity_pub_base64, 'base64')))
+    .toString('hex').toUpperCase()
+
+  await recipient.goto(sender.url())
+  await recipient.getByText(/对方的安全码已变更/).first().waitFor()
+  assert.equal(await recipient.getByRole('heading', { name: '协作群', exact: true }).count(), 0)
+  await button(recipient, '会话信息').click()
+  const member = recipient.getByText('安全码已变更', { exact: true }).locator('../..')
+  assert.equal((await member.locator('code').innerText()).replaceAll(' ', ''), fingerprint)
+  await button(member, '标记为已核验').click()
+  await button(recipient, '关闭信息面板').click()
+  await recipient.getByRole('heading', { name: '协作群', exact: true }).waitFor()
+  const text = '核验安全码后收到的群消息'
+  await sender.getByLabel('消息正文').fill(text)
+  await button(sender, '发送').click()
+  await recipient.locator('[data-read-seq]').getByText(text, { exact: true }).waitFor()
+  await button(recipient, '返回会话列表').click()
 }
 
 async function verifyPeerCall(browser, issues) {
@@ -474,8 +516,11 @@ try {
   assert.ok(await button(dialog(desktop), '创建群聊').isDisabled())
   await pick(desktop, 'bob')
   assert.equal(await dialog(desktop).getByRole('radio').count(), 0)
+  await seedPreviousFingerprint(mobile, owner.account)
   await button(dialog(desktop), '创建群聊').click()
   await desktop.getByRole('heading', { name: '协作群' }).waitFor()
+  await verifyWelcomeTrust(desktop, mobile)
+  console.log('安全码变更后已暂停入群，重新核验后已收到群消息。')
 
   const sender = (await auth(desktop)).access_token
   const reader = await rpc('account.login', {

@@ -787,7 +787,9 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
   }, [identity, client, mls])
 
   const verifyContact = useCallback(async (account: string, fingerprint: string) => {
-    await mls.verify(account, fingerprint, new AbortController().signal)
+    if (await mls.verify(account, fingerprint, new AbortController().signal)) {
+      setCycle((count) => count + 1)
+    }
   }, [mls])
 
   const cursor = timeline?.cursor

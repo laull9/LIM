@@ -3,8 +3,9 @@ import {
   defaultCapabilities, emptyPskIndex, encodeGroupState, encodeMlsMessage, generateKeyPackageWithKey, getCiphersuiteFromName,
   getCiphersuiteImpl, joinGroupWithExtensions, processMessage, zeroOutUint8Array,
 } from 'ts-mls'
-import type { ClientConfig, ClientState, Credential, Decoder, IncomingMessageCallback, KeyPackage, Proposal } from 'ts-mls'
+import type { ClientConfig, ClientState, Credential, Decoder, IncomingMessageCallback, KeyPackage, Proposal, Welcome } from 'ts-mls'
 import { defaultClientConfig } from 'ts-mls/clientConfig.js'
+import { makeKeyPackageRef } from 'ts-mls/keyPackage.js'
 import { decryptSenderData } from 'ts-mls/privateMessage.js'
 import { z } from 'zod'
 import { commitIntent, fromBase64, LimError, toBase64 } from './protocol'
@@ -82,6 +83,17 @@ export function readCredential(credential: Credential): DeviceCredential {
   const value = credentialSchema.safeParse(JSON.parse(decoder.decode(credential.identity)))
   if (!value.success) invalid()
   return value.data
+}
+
+export function readKeyPackage(bytes: Uint8Array) {
+  const message = decodeExact(decodeMlsMessage, bytes)
+  if (message.version !== 'mls10' || message.wireformat !== 'mls_key_package'
+    || message.keyPackage.version !== 'mls10' || message.keyPackage.cipherSuite !== suiteName) invalid()
+  return message.keyPackage
+}
+
+export async function keyPackageReference(pkg: KeyPackage) {
+  return toBase64(await makeKeyPackageRef(pkg, (await cipherSuite()).hash))
 }
 
 export async function generatePackage(identity: Identity, local: LocalIdentity) {
@@ -269,11 +281,15 @@ export async function createMlsGroup(identity: Identity, local: LocalIdentity, g
   }
 }
 
-export async function acceptWelcome(bytes: Uint8Array, pkg: LocalIdentity['packages'][string], config: ClientConfig) {
+export function readWelcome(bytes: Uint8Array): Welcome {
   const message = decodeExact(decodeMlsMessage, bytes)
-  const kp = decodeExact(decodeMlsMessage, pkg.publicBytes)
-  if (message.wireformat !== 'mls_welcome' || kp.wireformat !== 'mls_key_package') invalid()
-  const [state, extensions] = await joinGroupWithExtensions(message.welcome, kp.keyPackage, pkg.privateKeys,
+  if (message.version !== 'mls10' || message.wireformat !== 'mls_welcome'
+    || message.welcome.cipherSuite !== suiteName) invalid()
+  return message.welcome
+}
+
+export async function acceptWelcome(welcome: Welcome, pkg: LocalIdentity['packages'][string], config: ClientConfig) {
+  const [state, extensions] = await joinGroupWithExtensions(welcome, readKeyPackage(pkg.publicBytes), pkg.privateKeys,
     emptyPskIndex, await cipherSuite(), undefined, undefined, config)
   const extension = extensions.find((entry) => entry.extensionType === titleExtension)
   return { state, title: extension ? decoder.decode(extension.extensionData) : undefined }

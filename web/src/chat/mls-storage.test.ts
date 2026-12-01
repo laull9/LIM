@@ -1,10 +1,12 @@
 import 'fake-indexeddb/auto'
+import { encodeMlsMessage } from 'ts-mls'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MlsClient } from './mls'
-import { fromBase64, LimClient, LimError } from './protocol'
+import * as mlsCrypto from './mls-crypto'
+import { fromBase64, LimClient, LimError, toBase64 } from './protocol'
 import type { BinaryEvent, Conversation, ConversationRequest, EventHeader, Identity, PublishedIdentity } from './protocol'
 import {
-  acknowledge, alignWelcome, db, directoryScope, enqueue, openRoom, position, readMlsTitles,
+  acknowledge, alignWelcome, clearCachedChats, db, directoryScope, enqueue, openRoom, position, readMlsTitles,
   readTimeline, roomKey, saveEvents, trustScope,
 } from './storage'
 import { synchronizeRoom } from './sync'
@@ -75,7 +77,7 @@ function fixture(actors = [alice, bob]) {
     return client
   }
 
-  return { connect, create, identities, revoked, welcomes: storage }
+  return { connect, create, identities, packages, revoked, welcomes: storage }
 }
 
 beforeEach(async () => {
@@ -89,6 +91,137 @@ afterEach(() => {
 })
 
 describe('MLS persistence and identity', () => {
+  it('indexes older private packages and decodes the Welcome once when its key is last', async () => {
+    const { connect, packages, welcomes } = fixture()
+    const recipient = new MlsClient(connect(bob), bob)
+    await recipient.initialize(signal)
+    const key = trustScope(bob)
+    const local = (await db.mlsIdentities.get(key))!
+    for (const pkg of Object.values(local.packages)) delete pkg.keyPackageRef
+    const damagedId = Object.keys(local.packages)[0]
+    local.packages[damagedId].publicBytes = new Uint8Array(0)
+    await db.mlsIdentities.put(local)
+    packages.reverse()
+    const selected = packages[0].id
+    expect(Object.keys(local.packages).at(-1)).toBe(selected)
+    const group = await new MlsClient(connect(alice), alice).create([bob.account], '群名', signal)
+    const wire = welcomes.get(bob.device)!.welcome_base64
+    const decode = vi.spyOn(globalThis, 'atob')
+    const join = vi.spyOn(mlsCrypto, 'acceptWelcome')
+    await expect(recipient.ensureGroup(group, signal)).resolves.toMatchObject({ title: '群名' })
+    await recipient.ensureGroup(group, signal)
+    expect(decode.mock.calls.filter(([value]) => value === wire)).toHaveLength(1)
+    expect(join).toHaveBeenCalledOnce()
+    const remaining = (await db.mlsIdentities.get(key))!.packages
+    expect(Object.keys(remaining).sort()).toEqual(Object.keys(local.packages).filter((id) => id !== selected).sort())
+    expect(remaining[damagedId].keyPackageRef).toBeUndefined()
+    const indexed = Object.entries(remaining).filter(([id]) => id !== damagedId)
+    expect(indexed.every(([, pkg]) => pkg.keyPackageRef?.length === 44)).toBe(true)
+  })
+
+  it('keeps device data erased when it is cleared while older packages are being indexed', async () => {
+    const { connect } = fixture()
+    const recipient = new MlsClient(connect(bob), bob)
+    await recipient.initialize(signal)
+    const group = await new MlsClient(connect(alice), alice).create([bob.account], undefined, signal)
+    const key = trustScope(bob)
+    const local = (await db.mlsIdentities.get(key))!
+    for (const pkg of Object.values(local.packages)) delete pkg.keyPackageRef
+    await db.mlsIdentities.put(local)
+    const derive = mlsCrypto.keyPackageReference
+    vi.spyOn(mlsCrypto, 'keyPackageReference').mockImplementationOnce(async (pkg) => {
+      await clearCachedChats(bob)
+      return derive(pkg)
+    })
+    await expect(recipient.ensureGroup(group, signal)).rejects.toMatchObject({ kind: 'mls_state_unavailable' })
+    expect(await db.mlsIdentities.get(key)).toBeUndefined()
+    expect(await db.mlsGroups.get(roomKey(bob, room))).toBeUndefined()
+  })
+
+  it('keeps a cleared device identity erased when the server acknowledges its key packages', async () => {
+    const { connect } = fixture()
+    const client = connect(bob)
+    const upload = vi.mocked(client.uploadKeyPackages)
+    upload.mockImplementation(async (_, rows) => {
+      if (rows.length) await clearCachedChats(bob)
+      return { uploaded: rows.length, available: rows.length }
+    })
+    const recipient = new MlsClient(client, bob)
+    await expect(recipient.initialize(signal)).rejects.toMatchObject({ kind: 'mls_state_unavailable' })
+    expect(upload.mock.calls.at(-1)?.[1]).toHaveLength(8)
+    expect(await db.mlsIdentities.get(trustScope(bob))).toBeUndefined()
+  })
+
+  it('consumes a package only after the addressed Welcome authenticates with the configured suite', async () => {
+    const { connect, welcomes } = fixture()
+    const recipient = new MlsClient(connect(bob), bob)
+    await recipient.initialize(signal)
+    const group = await new MlsClient(connect(alice), alice).create([bob.account], '群名', signal)
+    const delivery = welcomes.get(bob.device)!
+    const original = delivery.welcome_base64
+    const welcome = mlsCrypto.readWelcome(fromBase64(original))
+    const encode = (value: typeof welcome) => toBase64(encodeMlsMessage({
+      version: 'mls10', wireformat: 'mls_welcome', welcome: value,
+    }))
+    const join = vi.spyOn(mlsCrypto, 'acceptWelcome')
+    delivery.welcome_base64 = encode({ ...welcome, cipherSuite: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519' })
+    await expect(recipient.ensureGroup(group, signal)).rejects.toMatchObject({ kind: 'mls_invalid_event' })
+    delivery.welcome_base64 = encode({ ...welcome, secrets: [] })
+    await expect(recipient.ensureGroup(group, signal)).rejects.toMatchObject({ kind: 'mls_state_unavailable' })
+    expect(join).not.toHaveBeenCalled()
+
+    const damaged = fromBase64(original)
+    damaged[damaged.length - 1] ^= 1
+    delivery.welcome_base64 = toBase64(damaged)
+    await expect(recipient.ensureGroup(group, signal)).rejects.toMatchObject({ kind: 'mls_invalid_event' })
+    expect(join).toHaveBeenCalledOnce()
+    expect(await db.mlsGroups.get(roomKey(bob, room))).toBeUndefined()
+    expect(await db.mlsTitles.get(roomKey(bob, room))).toBeUndefined()
+    expect(Object.keys((await db.mlsIdentities.get(trustScope(bob)))!.packages)).toHaveLength(8)
+    delivery.welcome_base64 = original
+    await expect(recipient.ensureGroup(group, signal)).resolves.toMatchObject({ title: '群名' })
+  })
+
+  it('keeps the Welcome available until a changed account root has been verified', async () => {
+    const { connect, identities } = fixture()
+    await new MlsClient(connect(alice), alice).initialize(signal)
+    const recipient = new MlsClient(connect(bob), bob)
+    await recipient.initialize(signal)
+    const first = await recipient.observeContact(alice.account, signal)
+    await recipient.verify(alice.account, first.fingerprint, signal)
+
+    identities.delete(alice.account)
+    const replacement = { ...alice, device: uuid() }
+    const group = await new MlsClient(connect(replacement), replacement).create([bob.account], '新邀请', signal)
+    await expect(recipient.ensureGroup(group, signal)).rejects.toMatchObject({ kind: 'identity_changed' })
+    const contact = (await db.trustedContacts.get(first.key))!
+    expect(contact.state).toBe('changed')
+    expect(await db.mlsGroups.get(roomKey(bob, room))).toBeUndefined()
+    expect(await db.mlsTitles.get(roomKey(bob, room))).toBeUndefined()
+    expect(Object.keys((await db.mlsIdentities.get(trustScope(bob)))!.packages)).toHaveLength(8)
+    await recipient.verify(alice.account, contact.fingerprint, signal)
+    await expect(recipient.ensureGroup(group, signal)).resolves.toMatchObject({ title: '新邀请' })
+  })
+
+  it('rechecks the observed fingerprint atomically if another tab verifies a new root during a join', async () => {
+    const { connect } = fixture()
+    const recipient = new MlsClient(connect(bob), bob)
+    await recipient.initialize(signal)
+    const group = await new MlsClient(connect(alice), alice).create([bob.account], '群名', signal)
+    const observed = await recipient.observeContact(alice.account, signal)
+    const other = await recipient.enrollmentStatus()
+    const accept = mlsCrypto.acceptWelcome
+    vi.spyOn(mlsCrypto, 'acceptWelcome').mockImplementationOnce(async (...args) => {
+      const joined = await accept(...args)
+      await db.trustedContacts.put({ ...observed, fingerprint: other.fingerprint, state: 'verified' })
+      return joined
+    })
+    await expect(recipient.ensureGroup(group, signal)).rejects.toMatchObject({ kind: 'identity_changed' })
+    expect(await db.mlsGroups.get(roomKey(bob, room))).toBeUndefined()
+    expect(await db.mlsTitles.get(roomKey(bob, room))).toBeUndefined()
+    expect(Object.keys((await db.mlsIdentities.get(trustScope(bob)))!.packages)).toHaveLength(8)
+  })
+
   it('posts the default three-account MLS group without a plaintext title and joins with the Welcome title', async () => {
     const { connect, create } = fixture([alice, bob, carol])
     const client = connect(alice)

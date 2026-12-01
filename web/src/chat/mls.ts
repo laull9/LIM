@@ -1,12 +1,12 @@
-import { decodeMlsMessage } from 'ts-mls'
 import type { ClientState, KeyPackage } from 'ts-mls'
 import { verifyKeyPackage } from 'ts-mls/keyPackage.js'
 import { verifyLeafNodeSignatureKeyPackage } from 'ts-mls/leafNode.js'
 import { z } from 'zod'
 import {
-  acceptWelcome, canonical, certificateBytes, cipherSuite, clientConfig, createMlsGroup, day, decodeExact, decoder,
-  encoder, encryptMessage, equal, fingerprint, generateIdentity, generatePackage, invalid, makeRotation,
-  readCredential, receiveEvent, restoreState, seconds, serializeState, sorted, suiteId, suiteName, validUuid, verifyCertificate,
+  acceptWelcome, canonical, certificateBytes, cipherSuite, clientConfig, createMlsGroup, day, decoder,
+  encoder, encryptMessage, equal, fingerprint, generateIdentity, generatePackage, invalid, keyPackageReference, makeRotation,
+  readCredential, readKeyPackage, readWelcome, receiveEvent, restoreState, seconds, serializeState,
+  sorted, suiteId, validUuid, verifyCertificate,
 } from './mls-crypto'
 import type { MlsRoute } from './mls-crypto'
 import { fromBase64, LimError, toBase64 } from './protocol'
@@ -23,6 +23,15 @@ const enrollmentReply = z.tuple([z.literal('lim.enrollment-certificate.v1'), val
   z.base64(), z.base64(), z.number().int().positive(), z.number().int().positive(), z.base64()])
 const absent = (error: unknown) => error instanceof LimError
   && ['not_found', 'not_found_or_forbidden', 'identity_not_found'].includes(error.kind)
+
+type ObservedDirectory = IdentityDirectory & { contact?: TrustedContact }
+
+async function saveKeyPackages(local: LocalIdentity, signal: AbortSignal) {
+  signal.throwIfAborted()
+  // Another tab can erase the identity while keys are being generated or uploaded.
+  const updated = await db.mlsIdentities.update(local.key, { packages: local.packages })
+  if (!updated) throw new LimError('mls_state_unavailable')
+}
 
 export class MlsClient {
   readonly #client: LimClient
@@ -65,7 +74,7 @@ export class MlsClient {
       const expired = Object.entries(local.packages).filter(([, pkg]) => pkg.expiresAt + 30 * day < seconds())
       if (expired.length) {
         for (const [id] of expired) delete local.packages[id]
-        await db.mlsIdentities.put(local)
+        await saveKeyPackages(local, signal)
       }
       let available = 0
       let probeSupported = true
@@ -83,18 +92,18 @@ export class MlsClient {
           : Date.now() - this.#registeredAt >= 60 * 60 * 1000 ? 1 : 0
       const additions = retry.length ? retry : await Promise.all(
         Array.from({ length: target }, async () => {
-          const { publicBytes, privateKeys, expiresAt, uploaded } = await generatePackage(this.#identity, current)
-          return [crypto.randomUUID(), { publicBytes, privateKeys, expiresAt, uploaded }] as const
+          const { publicPackage, ...pkg } = await generatePackage(this.#identity, current)
+          return [crypto.randomUUID(), { ...pkg, keyPackageRef: await keyPackageReference(publicPackage) }] as const
         }),
       )
       if (additions.length) {
         local = { ...local, packages: { ...local.packages, ...Object.fromEntries(additions) } }
-        await db.mlsIdentities.put(local)
+        await saveKeyPackages(local, signal)
         await this.#client.uploadKeyPackages(generation, additions.map(([id, pkg]) => ({
           id, cipher_suite: suiteId, package_base64: toBase64(pkg.publicBytes), expires_at: pkg.expiresAt,
         })), signal)
         for (const [id] of additions) local.packages[id] = { ...local.packages[id], uploaded: true }
-        await db.mlsIdentities.put(local)
+        await saveKeyPackages(local, signal)
       }
       if (additions.length) this.#registeredAt = Date.now()
       this.#checkedAt = Date.now()
@@ -212,19 +221,20 @@ export class MlsClient {
   async verify(account: string, expected: string, signal: AbortSignal) {
     const contact = await this.observeContact(account, signal)
     if (contact.fingerprint !== expected) throw new LimError('identity_changed')
-    await db.transaction('rw', db.trustedContacts, async () => {
+    return db.transaction('rw', db.trustedContacts, async () => {
       const current = await db.trustedContacts.get(contact.key)
       if (current?.fingerprint !== expected) throw new LimError('identity_changed')
       await db.trustedContacts.put({ ...current, state: 'verified' })
+      return current.state === 'changed'
     })
   }
 
   async #directories(accounts: string[], signal: AbortSignal) {
-    const directories = new Map<string, IdentityDirectory>()
+    const directories = new Map<string, ObservedDirectory>()
     for (const account of sorted(accounts)) {
       const directory = await this.#directory(account, signal)
-      directories.set(account, directory)
-      if (account !== this.#identity.account) await this.#trust(directory)
+      const contact = account === this.#identity.account ? undefined : await this.#trust(directory)
+      directories.set(account, { ...directory, contact })
     }
     return directories
   }
@@ -234,6 +244,7 @@ export class MlsClient {
     if (!local || directory?.identity_pub_base64 !== local.published.identity_pub_base64) {
       throw new LimError('invalid_identity')
     }
+    return local
   }
 
   async observe(conversation: Conversation, signal: AbortSignal) {
@@ -250,10 +261,11 @@ export class MlsClient {
     return clientConfig((account, root) => directories.get(account)?.identity_pub_base64 === root)
   }
 
-  async #assertTrusted(accounts: Iterable<string>) {
-    const rows = await db.trustedContacts.bulkGet(sorted(accounts).filter((id) => id !== this.#identity.account)
-      .map((id) => `${this.#identityKey}/${id}`))
-    if (rows.some((contact) => contact?.state === 'changed')) throw new LimError('identity_changed')
+  async #assertTrusted(directories: Map<string, ObservedDirectory>) {
+    const observed = [...directories.values()].flatMap(({ contact }) => contact ? [contact] : [])
+    const current = await db.trustedContacts.bulkGet(observed.map((contact) => contact.key))
+    if (current.some((contact, i) => !contact || contact.state === 'changed'
+      || contact.fingerprint !== observed[i].fingerprint)) throw new LimError('identity_changed')
   }
 
   async #claim(expected: Map<string, string>, directories: Map<string, IdentityDirectory>,
@@ -265,9 +277,7 @@ export class MlsClient {
       if (pkg.account_id === this.#identity.account && ignoreOwnDevices.has(pkg.device_id)) continue
       if (pkg.cipher_suite !== suiteId || expected.get(pkg.device_id) !== pkg.account_id
         || packages.has(pkg.device_id)) throw new LimError('invalid_identity')
-      const message = decodeExact(decodeMlsMessage, fromBase64(pkg.package_base64))
-      if (message.wireformat !== 'mls_key_package' || message.keyPackage.cipherSuite !== suiteName) invalid()
-      const kp = message.keyPackage
+      const kp = readKeyPackage(fromBase64(pkg.package_base64))
       const directory = directories.get(pkg.account_id)
       const registered = directory?.devices.find((entry) => entry.device_id === pkg.device_id)
       const [, leafAccount, leafDevice, root, signing, version, expiry, cert] = readCredential(kp.leafNode.credential)
@@ -293,10 +303,8 @@ export class MlsClient {
     return this.#lock(key, async () => {
       let pending = await db.mlsCreations.get(key)
       const directories = await this.#directories([...ids, account], signal)
-      await this.#ownRoot(directories.get(account))
-      await this.#assertTrusted(directories.keys())
-      const local = await db.mlsIdentities.get(this.#identityKey)
-      if (!local) invalid()
+      const local = await this.#ownRoot(directories.get(account))
+      await this.#assertTrusted(directories)
       if (!pending) {
         const expected = new Map<string, string>()
         for (const directory of directories.values()) {
@@ -312,11 +320,12 @@ export class MlsClient {
         const packages = await this.#claim(expected, directories, new Set([device]), signal)
         const group = crypto.randomUUID()
         const created = await createMlsGroup(this.#identity, local, group, [...packages.values()], this.#config(directories), title)
+        const welcome = created.welcome && toBase64(created.welcome)
         pending = {
           key, state: created.state, title,
           request: { profile: 'mls', client_create_key: crypto.randomUUID(), account_ids: ids,
-            group_instance_id: group, welcomes: created.welcome
-              ? [...packages.keys()].map((id) => ({ device_id: id, welcome_base64: toBase64(created.welcome!) })) : [] },
+            group_instance_id: group, welcomes: welcome
+              ? [...packages.keys()].map((id) => ({ device_id: id, welcome_base64: welcome })) : [] },
         }
         await db.mlsCreations.put(pending)
       }
@@ -352,6 +361,29 @@ export class MlsClient {
     if (existing) invalid()
   }
 
+  async #welcomePackages(local: LocalIdentity, signal: AbortSignal) {
+    const index = new Map<string, string>()
+    const missingReferences = new Map<string, string>()
+    for (const [id, pkg] of Object.entries(local.packages)) {
+      let reference = pkg.keyPackageRef
+      if (reference === undefined) {
+        // Older LIM clients saved the public package and private keys without the RFC reference.
+        signal.throwIfAborted()
+        let published
+        try {
+          published = readKeyPackage(pkg.publicBytes)
+        } catch {
+          // An unreadable local package cannot receive an invitation. Keep the other keys usable.
+          continue
+        }
+        reference = await keyPackageReference(published)
+        missingReferences.set(id, reference)
+      }
+      index.set(reference, id)
+    }
+    return { index, missingReferences }
+  }
+
   async ensureGroup(conversation: Conversation, signal: AbortSignal): Promise<MlsGroup> {
     const room = roomKey(this.#identity, conversation.conversation_id)
     const known = await db.mlsGroups.get(room)
@@ -362,47 +394,60 @@ export class MlsClient {
     await this.initialize(signal)
     return this.#lock(this.#identityKey, async () => {
       const latest = await db.mlsGroups.get(room)
-      if (latest) return latest
-      const local = await db.mlsIdentities.get(this.#identityKey)
-      if (!local) invalid()
+      if (latest) {
+        if (latest.groupInstanceId !== conversation.group_instance_id) throw new LimError('mls_state_unavailable')
+        return latest
+      }
       const { welcomes } = await this.#client.welcomes(this.#identity.generation, conversation.conversation_id, signal)
-      const directories = await this.#directories([this.#identity.account, ...(conversation.members?.map((member) => member.account) ?? [])], signal)
-      await this.#ownRoot(directories.get(this.#identity.account))
-      const config = this.#config(directories)
       const eligible = welcomes.filter((entry) => entry.group_instance_id === conversation.group_instance_id)
         .sort((a, b) => BigInt(a.join_seq) > BigInt(b.join_seq) ? -1 : 1)
-      for (const welcome of eligible) {
-        for (const [id, pkg] of Object.entries(local.packages)) {
-          let joined
-          try {
-            joined = await acceptWelcome(fromBase64(welcome.welcome_base64), pkg, config)
-          } catch {
-            // Each stored private KeyPackage is eligible for only its own Welcome.
-            continue
-          }
-          const { state, title } = joined
-          const offset = state.groupContext.epoch - BigInt(welcome.epoch)
-          if (!equal(state.groupContext.groupId, encoder.encode(welcome.group_instance_id))
-            || offset < 0n || offset > 1n || BigInt(welcome.epoch) > BigInt(conversation.epoch!)
-            || BigInt(welcome.join_seq) > BigInt(conversation.last_seq)) invalid()
-          for (const node of state.ratchetTree) {
-            if (node?.nodeType !== 'leaf') continue
-            const [, account, device, , signing] = readCredential(node.leaf.credential)
-            if (!directories.get(account)?.devices.some((entry) => entry.device_id === device
-              && entry.signing_pub_base64 === signing && entry.expires_at > seconds())) invalid()
-          }
-          const row = this.#row(conversation, serializeState(state), welcome.epoch, welcome.join_seq, title)
-          await db.transaction('rw', db.mlsGroups, db.mlsIdentities, db.mlsTitles, async () => {
-            const current = await db.mlsIdentities.get(local.key)
-            if (!current?.packages[id]) invalid()
-            delete current.packages[id]
-            await db.mlsIdentities.put(current)
-            await this.#checkGroupBinding(row)
-            await db.mlsGroups.add(row)
-            if (title) await db.mlsTitles.put({ room, title })
-          })
-          return row
+      if (!eligible.length) throw new LimError('mls_state_unavailable')
+      const directories = await this.#directories([this.#identity.account, ...(conversation.members?.map((member) => member.account) ?? [])], signal)
+      const local = await this.#ownRoot(directories.get(this.#identity.account))
+      if ([...directories.values()].some(({ contact }) => contact?.state === 'changed')) {
+        throw new LimError('identity_changed')
+      }
+      const config = this.#config(directories)
+      const { index, missingReferences } = await this.#welcomePackages(local, signal)
+      for (const delivery of eligible) {
+        signal.throwIfAborted()
+        const welcome = readWelcome(fromBase64(delivery.welcome_base64))
+        let packageId: string | undefined
+        for (const { newMember } of welcome.secrets) {
+          packageId = index.get(toBase64(newMember))
+          if (packageId !== undefined) break
         }
+        if (packageId === undefined) continue
+        const pkg = local.packages[packageId]
+        const { state, title } = await acceptWelcome(welcome, pkg, config).catch(invalid)
+        const offset = state.groupContext.epoch - BigInt(delivery.epoch)
+        if (!equal(state.groupContext.groupId, encoder.encode(delivery.group_instance_id))
+          || offset < 0n || offset > 1n || BigInt(delivery.epoch) > BigInt(conversation.epoch!)
+          || BigInt(delivery.join_seq) > BigInt(conversation.last_seq)) invalid()
+        for (const node of state.ratchetTree) {
+          if (node?.nodeType !== 'leaf') continue
+          const [, account, device, , signing] = readCredential(node.leaf.credential)
+          if (!directories.get(account)?.devices.some((entry) => entry.device_id === device
+            && entry.signing_pub_base64 === signing && entry.expires_at > seconds())) invalid()
+        }
+        const row = this.#row(conversation, serializeState(state), delivery.epoch, delivery.join_seq, title)
+        await db.transaction('rw', [db.mlsGroups, db.mlsIdentities, db.mlsTitles, db.trustedContacts], async () => {
+          const current = await db.mlsIdentities.get(local.key)
+          signal.throwIfAborted()
+          if (!current) throw new LimError('mls_state_unavailable')
+          const stored = current.packages[packageId]
+          if (!stored || !equal(stored.publicBytes, pkg.publicBytes)) invalid()
+          await this.#assertTrusted(directories)
+          for (const [id, reference] of missingReferences) {
+            if (current.packages[id]) current.packages[id].keyPackageRef = reference
+          }
+          delete current.packages[packageId]
+          await db.mlsIdentities.put(current)
+          await this.#checkGroupBinding(row)
+          await db.mlsGroups.add(row)
+          if (title) await db.mlsTitles.put({ room, title })
+        })
+        return row
       }
       throw new LimError('mls_state_unavailable')
     })
@@ -512,7 +557,7 @@ export class MlsClient {
 
   async prepare(conversation: Conversation, message: PendingMessage, signal: AbortSignal) {
     const directories = await this.observe(conversation, signal)
-    await this.#assertTrusted(directories.keys())
+    await this.#assertTrusted(directories)
     return this.#lock(message.room, async () => {
       signal.throwIfAborted()
       const [group, pending] = await Promise.all([db.mlsGroups.get(message.room), db.outbox.get(message.id)])
@@ -586,7 +631,7 @@ export class MlsClient {
       throw new LimError('epoch_conflict', true)
     }
     const directories = await this.observe(conversation, signal)
-    await this.#assertTrusted(directories.keys())
+    await this.#assertTrusted(directories)
     const pending = await this.#lock(room, async () => {
       const current = await db.mlsGroups.get(room)
       if (current?.revision !== group.revision) throw new LimError('epoch_conflict', true)

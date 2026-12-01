@@ -1102,7 +1102,12 @@ export function decodePayload(contentType: WireEvent['content_type'], bytes: Uin
   }
 }
 
-export const fromBase64 = (value: string) => Uint8Array.from(atob(value), (byte) => byte.charCodeAt(0))
+export function fromBase64(value: string) {
+  const decoded = atob(value)
+  const bytes = new Uint8Array(decoded.length)
+  for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i)
+  return bytes
+}
 
 export function toBase64(bytes: Uint8Array) {
   const chunks: string[] = []

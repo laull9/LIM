@@ -64,3 +64,25 @@ python3 -B benchmarks/scale_256.py --server "$server" --backend postgresql
 ```
 
 JSON 输出包含提交成功与失败数、提示和事件投递数、慢读连接观察到的关闭情况、服务端 RSS，以及从发起提交到收到回执、提示、事件页三个阶段的 P50、P95、P99。PostgreSQL 轮次同样使用 `LIM_PG_BINDIR`。使用 `--duration 5` 可缩短运行时间，长轮次才检查慢读连接回收。额外的 `--rate 80` 轮次可观察连接在空闲期限前的回收表现。
+
+## Web 客户端 MLS 入群
+
+在仓库根目录执行以下命令。基准使用 Web 工程的 Vite 生产构建和 Playwright Chromium。若要指定本机的 Chrome for Testing，可将 `LIM_CHROMIUM_EXECUTABLE` 设为其可执行文件路径。[基准脚本](../web/benchmarks/mls-welcome.mjs)
+
+```sh
+node web/benchmarks/mls-welcome.mjs --build build/mls-welcome/current
+node web/benchmarks/mls-welcome.mjs build/mls-welcome/current
+```
+
+比较两个版本时，在各自的 `web/benchmarks/` 下使用同一脚本，分别构建一个输出目录，再把两个目录作为参数传入。每个场景启动独立浏览器，生成八人群和真实 MLS 邀请，用 IndexedDB 保存密钥。计时从接收端调用 `ensureGroup` 开始，到群状态写入成功结束。身份目录和投递服务在内存中应答，建群、密钥生成与网络往返时间在计时区间外。
+
+macOS arm64、Chrome for Testing 159.0.8154.6、`ts-mls@1.6.4`。基线是 `3f2b1d4`。每个版本每场景预热两次、测量七次，共跑三轮并轮换版本顺序，表中为三轮中位数的中位数。
+
+| 本机密钥包与命中位置 | 入群中位耗时（ms），原版 → 优化后 | JS 堆峰值增量（MiB），原版 → 优化后 | 入群后渲染进程 RSS（MiB），原版 → 优化后 |
+| --- | ---: | ---: | ---: |
+| 8 个，首项 | 4.4 → 4.3 | 0.67 → 0.49 | 289.75 → 290.55 |
+| 8 个，末项 | 6.0 → 4.4 | 0.91 → 0.48 | 290.16 → 290.95 |
+| 64 个，末项 | 17.2 → 4.9 | 1.22 → 0.83 | 293.80 → 294.75 |
+| 64 个旧版密钥包，末项，计入首次补索引 | 17.3 → 7.3 | 1.23 → 1.07 | 294.42 → 294.39 |
+
+每次入群前触发一次垃圾回收，入群期间采样 JavaScript 堆，记录相对起点的最大增量。RSS 是入群后由操作系统读取的测试浏览器所有渲染进程驻留内存之和。各场景的 RSS 差值在 −0.03 到 +0.95 MiB 之间。
