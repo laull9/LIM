@@ -167,3 +167,52 @@ jobs:
             test "$latest" = "ghcr.io/${GITHUB_REPOSITORY,,}:latest"
             test "$(docker image inspect --format '{{.Id}}' "$latest")" = "$(docker image inspect --format '{{.Id}}' "$image")"
           fi
+
+  release:
+    name: Publish GitHub Release
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Publish release with versioned Compose file
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Skipping GitHub Release for non-version tag: $tag"
+            exit 0
+          fi
+
+          compose="$RUNNER_TEMP/compose.yaml"
+          sed 's/LIM_IMAGE_TAG:-latest/LIM_IMAGE_TAG:-'"$tag"'/' compose.yaml > "$compose"
+          grep -Fq 'LIM_IMAGE_TAG:-'"$tag"'}' "$compose"
+
+          if release=$(gh release view "$tag" --json author,isDraft,assets); then
+            if ! jq -e '.isDraft and .author.login == "github-actions[bot]"' <<< "$release" >/dev/null; then
+              echo "Keeping existing release for $tag"
+              exit 0
+            fi
+          else
+            options=()
+            if [[ "$tag" == *-* ]]; then
+              options+=(--prerelease)
+            fi
+            gh release create "$tag" --verify-tag --draft --title "LIM $tag" --generate-notes \
+              --notes '下载本页的 `compose.yaml`，在文件所在目录执行 `docker compose up -d`。附件默认使用此发布的镜像。' \
+              "${options[@]}"
+            release='{"assets":[]}'
+          fi
+
+          if ! jq -e '.assets | any(.name == "compose.yaml" and .state == "uploaded")' <<< "$release" >/dev/null; then
+            gh release upload "$tag" "$compose" --clobber
+          fi
+          gh release edit "$tag" --draft=false

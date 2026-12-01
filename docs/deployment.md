@@ -14,6 +14,8 @@ docker compose up -d
 
 版本标签 `vX.Y.Z` 会发布 `:vX.Y.Z` 和 `:X.Y.Z`，稳定版同时更新 `:latest`。用 `LIM_IMAGE_TAG=main docker compose up -d` 体验主分支镜像，用 `LIM_IMAGE_TAG=v0.0.3 docker compose up -d` 固定版本。Release 附带的 Compose 文件默认固定到该 Release，设置 `LIM_IMAGE_TAG=latest` 可跟随稳定发布。GHCR 公共镜像支持 Linux amd64 和 arm64。
 
+推送 `vX.Y.Z` 标签后，Actions 会在两种架构的镜像通过匿名拉取和 Compose 启动检查后，自动创建 GitHub Release 并上传固定到该标签的 `compose.yaml`。推送 `vX.Y.Z-rc.1` 这类标签会创建预发布版本。
+
 ## 公网 HTTPS
 
 在服务器上用 Compose 启动 LIM，把浏览器访问的 HTTPS 地址设置为 `LIM_PUBLIC_ORIGIN`。这个值决定通行密钥的站点身份。
