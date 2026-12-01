@@ -12,7 +12,7 @@ docker compose up -d
 
 打开 [localhost:8080](http://localhost:8080/)。Compose 每次执行 `up` 时都会拉取 `:latest` 稳定镜像，镜像变更时替换容器并复用数据卷。已运行容器会在下一次执行部署命令时更新。[Docker Compose 拉取策略](https://docs.docker.com/reference/compose-file/services/#pull_policy)
 
-版本标签 `vX.Y.Z` 会发布 `:vX.Y.Z` 和 `:X.Y.Z`，稳定版同时更新 `:latest`。用 `LIM_IMAGE_TAG=main docker compose up -d` 体验主分支镜像，用 `LIM_IMAGE_TAG=v0.0.2 docker compose up -d` 固定版本。Release 附带的 Compose 文件默认固定到该 Release，设置 `LIM_IMAGE_TAG=latest` 可跟随稳定发布。GHCR 公共镜像支持 Linux amd64 和 arm64。
+版本标签 `vX.Y.Z` 会发布 `:vX.Y.Z` 和 `:X.Y.Z`，稳定版同时更新 `:latest`。用 `LIM_IMAGE_TAG=main docker compose up -d` 体验主分支镜像，用 `LIM_IMAGE_TAG=v0.0.3 docker compose up -d` 固定版本。Release 附带的 Compose 文件默认固定到该 Release，设置 `LIM_IMAGE_TAG=latest` 可跟随稳定发布。GHCR 公共镜像支持 Linux amd64 和 arm64。
 
 ## 公网 HTTPS
 

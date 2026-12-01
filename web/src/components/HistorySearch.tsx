@@ -21,7 +21,7 @@ export function HistorySearch({ close }: { close: () => void }) {
     catch { return { needle, hits: [], failed: true } }
   }, [scope, titles, needle])
   return <div className="grid gap-3">
-    <label htmlFor="history-query" className="text-sm">搜索所有会话在此设备已保存的消息和附件名</label>
+    <label htmlFor="history-query" className="text-sm">搜索本机已保存的聊天记录与文件名</label>
     <Input id="history-query" type="search" autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="消息内容或文件名" />
     {query.trim() && (result?.needle !== query.trim() ? <p role="status">正在查找…</p> : result.failed ?
       <p role="alert">无法读取本机消息索引，请重新打开搜索。</p> : <>

@@ -171,7 +171,7 @@ end
 
 function build_server()
     cprint("${bright}→ 构建 lim-server")
-    local code, errors = os.execv(os.programfile(), {"build", "lim-server"},
+    local code, errors = os.execv(os.programfile(), {"build", "-y", "lim-server"},
         {try = true, curdir = project_root()})
     if code ~= 0 then
         raise("xmake build lim-server 失败（退出码 " .. tostring(code) .. "）"

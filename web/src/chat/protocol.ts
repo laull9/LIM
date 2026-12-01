@@ -264,30 +264,30 @@ const errors: Record<string, string> = {
   github_session_changed: '当前 LIM 账号已切换，请从要绑定的账号重新开始。',
   username_taken: '这个用户名已被使用，请换一个。',
   not_found_or_forbidden: '此会话已不存在或无权操作。',
-  recovery_required: '服务已切换恢复代次。请重新连接设备。',
-  cursor_expired: '部分历史消息已过期。',
-  payload_too_large: '内容超过允许的体积上限。',
-  idempotency_expired: '这条消息的原始发送记录已过期。',
-  idempotency_conflict: '此消息与服务端已有的发送记录冲突。',
+  recovery_required: '服务已重置，请重新登录。',
+  cursor_expired: '部分较早的消息已过期。',
+  payload_too_large: '内容过大，超出限制。',
+  idempotency_expired: '发送记录已过期，请重新发送。',
+  idempotency_conflict: '消息发送状态冲突，请稍后重试。',
   overloaded: '服务繁忙，正在重试。',
   rate_limited: '操作过于频繁，请稍后重试。',
   temporarily_unavailable: '服务暂时不可用，正在重试。',
-  network: '连接已中断，正在重试。',
-  unsupported_endpoint: '当前服务尚未提供此接口。',
-  epoch_conflict: '会话密钥已更新，正在同步新密钥。',
-  rekey_required: '有设备失效，会话已冻结。请在会话信息中移除失效设备并换钥。',
-  identity_changed: '联系人身份发生变化。请在会话信息中带外比对安全码并重新核验。',
-  mls_identity_rekey_required: '群内仍有设备使用旧身份。需要重新授权并更新群成员后才能发送。',
-  invalid_enrollment: '授权码无效、已过期或不属于当前设备。',
-  identity_authorization_required: '这台设备需要由已有的身份登记设备授权。',
-  invalid_identity: '设备证书或 MLS 密钥包验证失败。',
-  key_packages_unavailable: '部分成员暂时没有可用的密钥包。请让对方上线后重试。',
-  mls_target_pending: '请先在这台新设备导入授权码并联网，再点同步会话授权。',
-  mls_no_devices_to_add: '本账号没有待加入此会话的已授权设备。',
-  mls_state_unavailable: '此设备缺少连续的 MLS 状态，请从已授权设备重新加入会话。',
-  mls_invalid_event: 'MLS 事件验证失败，已暂停同步和发送。',
-  mls_attachment_requires_encryption: '请加密附件后再发送。',
-  invalid_response: '服务器返回了无法识别的响应。',
+  network: '网络已断开，正在重连。',
+  unsupported_endpoint: '当前服务暂不支持此功能。',
+  epoch_conflict: '会话状态已更新，正在同步。',
+  rekey_required: '检测到失效设备，请前往会话信息清理后继续发送。',
+  identity_changed: '对方的安全码已变更，请前往会话信息重新核验。',
+  mls_identity_rekey_required: '有设备需要重新授权并更新成员后才能继续发送。',
+  invalid_enrollment: '授权码无效、已过期或不属于此设备。',
+  identity_authorization_required: '这台设备需要由已登录的原设备授权。',
+  invalid_identity: '设备安全验证失败，请重试。',
+  key_packages_unavailable: '对方尚未准备就绪，请对方上线后重试。',
+  mls_target_pending: '请先在新设备导入授权码并联网，再点击同步授权。',
+  mls_no_devices_to_add: '当前没有待加入此会话的已授权设备。',
+  mls_state_unavailable: '此设备暂无法同步此会话，请从原设备重新授权加入。',
+  mls_invalid_event: '消息校验失败，已暂停此会话同步。',
+  mls_attachment_requires_encryption: '附件保护失败，请重试发送。',
+  invalid_response: '收到异常响应，请稍后重试。',
 }
 
 export class LimError extends Error {
@@ -1094,11 +1094,11 @@ export function decodeBody(item: WireEvent) {
 }
 
 export function decodePayload(contentType: WireEvent['content_type'], bytes: Uint8Array) {
-  if (contentType === 'application/octet-stream') return `二进制消息 · ${bytes.length} 字节`
+  if (contentType === 'application/octet-stream') return `二进制内容 · ${bytes.length} B`
   try {
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
   } catch {
-    return '此消息包含无效的 UTF-8。'
+    return '无法显示此消息内容。'
   }
 }
 

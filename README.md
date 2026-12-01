@@ -15,7 +15,9 @@ LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。�
 
 ## 构建与测试
 
-需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。独立服务还需要 libcurl 7.85+、libfido2 1.14+ 与 [gRPC 构建依赖](docs/rpc.md#grpc)。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。xmake 会获取固定版本的 standalone Asio 1.36.0 和 yyjson 0.12.0。
+需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+ 和 OpenSSL 3.0+ `libcrypto` 开发包。独立服务还需要 libcurl 7.85+、libfido2 1.14+ 与 [gRPC 构建依赖](docs/rpc.md#grpc)。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。
+
+xmake 可复用系统中的 libpq 14+，找不到时会下载并构建锁定的 libpq 18.4。xmake 也会获取固定版本的 standalone Asio 1.36.0 和 yyjson 0.12.0。`xmake dev` 和 `xmake dev-server` 会自动确认 xmake 的依赖安装。
 
 ```sh
 xmake f -m debug --toolchain=clang -o build/xmake

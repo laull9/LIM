@@ -17,7 +17,7 @@ const NAV: { key: NavKey; label: string; icon: typeof MessageSquare }[] = [
   { key: 'settings', label: '设置', icon: Settings },
 ]
 
-/** 左侧潮汐导轨：品牌、视图切换、外观与账号菜单。 */
+/** 主导航栏：桌面端为左侧导轨，移动端切换为底部导航栏。 */
 export function Rail() {
   const {
     identity, unread, incomingRequests, nav, setNav, refresh, status, setWorkspace, logout,
@@ -39,9 +39,11 @@ export function Rail() {
         </svg>
       </div>
 
-      <WaveMark size={38} />
+      <span className={styles.brandMark}>
+        <WaveMark size={38} />
+      </span>
 
-      <nav className={styles.nav}>
+      <nav className={styles.nav} aria-label="主导航">
         {NAV.map(({ key, label, icon: Icon }) => {
           const active = nav === key
           const pending = key === 'contacts' ? pendingCount : 0
@@ -50,16 +52,20 @@ export function Rail() {
             <Tooltip key={key}>
               <TooltipTrigger asChild>
                 <button
+                  type="button"
                   className={styles.navBtn}
                   data-active={active}
                   aria-label={pending ? `${label}，${pending} 条待处理好友申请` : count ? `${label}，${count} 条未读消息` : label}
                   aria-current={active ? 'page' : undefined}
                   onClick={() => setNav(key)}
                 >
-                  <Icon size={21} strokeWidth={2.1} aria-hidden="true" />
-                  {count > 0 && (
-                    <span className={styles.count} data-pending={key === 'contacts' ? pending > 0 : undefined}>{count > 99 ? '99+' : count}</span>
-                  )}
+                  <span className={styles.navIcon}>
+                    <Icon size={21} strokeWidth={active ? 2.3 : 2} aria-hidden="true" />
+                    {count > 0 && (
+                      <span className={styles.count} data-pending={key === 'contacts' ? pending > 0 : undefined}>{count > 99 ? '99+' : count}</span>
+                    )}
+                  </span>
+                  <span className={styles.navLabel}>{label}</span>
                 </button>
               </TooltipTrigger>
               <TooltipContent side="right">{label}</TooltipContent>
@@ -71,38 +77,35 @@ export function Rail() {
       <div className={styles.bottom}>
         <Tooltip>
           <TooltipTrigger asChild>
-            <button className={styles.themeBtn} onClick={toggle}
-              aria-label={theme === 'light' ? '切换到涨潮（深色）' : '切换到退潮（浅色）'}>
+            <button type="button" className={styles.themeBtn} onClick={toggle}
+              aria-label={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'}>
               {theme === 'light' ? <Moon size={19} aria-hidden="true" /> : <Sun size={19} aria-hidden="true" />}
             </button>
           </TooltipTrigger>
-          <TooltipContent side="right">{theme === 'light' ? '涨潮 · 深色' : '退潮 · 浅色'}</TooltipContent>
+          <TooltipContent side="right">{theme === 'light' ? '深色模式' : '浅色模式'}</TooltipContent>
         </Tooltip>
 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <button className={styles.avatarBtn} aria-label="账号与设备">
+            <button type="button" className={styles.avatarBtn} aria-label="账号与设备">
               {avatarInitials(identity.display_name || identity.username || identity.device)}
             </button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent side="right" align="end" className="w-60">
+          <DropdownMenuContent side="right" align="end" className="w-56">
             <DropdownMenuLabel className="normal-case tracking-normal text-foreground">
               <span className="block truncate text-sm font-extrabold">{accountLabel(identity)}</span>
               {identity.username && (
                 <span className="block truncate text-xs font-semibold text-muted-foreground">@{identity.username}</span>
               )}
-              <span className="mt-0.5 block truncate font-mono text-[10px] text-muted-foreground" title={identity.device}>
-                设备 {identity.device.slice(0, 12)}…
-              </span>
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
             <DropdownMenuItem disabled>
               <span className={`size-2 rounded-full ${status.state === 'online' ? 'bg-kelp' : 'bg-amber'}`} />
-              {status.state === 'online' ? '已连接' : status.state === 'blocked' ? '同步暂停' : '使用本地缓存'}
+              {status.state === 'online' ? '在线' : status.state === 'blocked' ? '同步暂停' : '离线'}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={refresh}>
-              <RefreshCw /> 刷新会话目录
+              <RefreshCw /> 刷新
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => setWorkspace('devices')}>
               <Monitor /> 账号与设备

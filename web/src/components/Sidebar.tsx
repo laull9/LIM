@@ -11,7 +11,7 @@ import { Separator } from './ui/separator'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import { WaveLine } from './WaveDecor'
 import { useChat } from '../chat/chat-context'
-import { accountLabel, avatarInitials, contactName, PROFILE_LABEL, roomColor, roomTitle } from '../chat/naming'
+import { accountLabel, avatarInitials, contactName, formatListTime, roomColor, roomTitle } from '../chat/naming'
 import { explain } from '../chat/protocol'
 import type { AccountPrefs, ContactEntry, Conversation } from '../chat/protocol'
 import { roomKey } from '../chat/storage'
@@ -63,7 +63,7 @@ function ChatActions() {
 function ChatsView() {
   const {
     rooms, roomsError, ready, active, search, setSearch, refresh, status, identity, setWorkspace, needsEnrollment,
-    previews, unread, openRoom, realtime, remarks,
+    previews, unread, openRoom, remarks,
   } = useChat()
   const [filter, setFilter] = useState<Filter>('all')
   const field = useRef<HTMLInputElement>(null)
@@ -102,22 +102,22 @@ function ChatsView() {
   }, [])
 
   const subtitle = roomsError
-    ? '目录同步失败 · 显示缓存'
-    : !ready ? '正在同步会话…' : status.state === 'offline'
-      ? '连接已中断 · 正在重连…'
-      : rooms.length > 0
-        ? (realtime ? '已同步 · 实时推送' : '已同步 · 定时更新')
-        : '暂无会话'
+    ? '暂时无法刷新'
+    : !ready ? '正在加载会话…'
+      : status.state === 'offline' ? '离线 · 重连中'
+        : ''
 
   return (
-    <>
-      <header className="px-5 pt-5 pb-3">
+    <div className={styles.panelView}>
+      <header className={styles.header}>
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <h1 className="text-xl font-extrabold tracking-tight">消息</h1>
-            <p className="mt-0.5 truncate text-xs font-medium text-muted-foreground" data-state={status.state}>
-              {subtitle}
-            </p>
+            {subtitle && (
+              <p className="mt-0.5 truncate text-xs font-medium text-muted-foreground" data-state={status.state}>
+                {subtitle}
+              </p>
+            )}
           </div>
           <div className="flex items-center gap-1">
             <Tooltip>
@@ -126,7 +126,7 @@ function ChatsView() {
                   <RefreshCw />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>刷新目录</TooltipContent>
+              <TooltipContent>刷新</TooltipContent>
             </Tooltip>
             <Button size="sm" variant="ghost" onClick={() => setWorkspace('history')}><Search />查记录</Button>
           </div>
@@ -134,7 +134,7 @@ function ChatsView() {
 
         <ChatActions />
         {needsEnrollment && <Button variant="link" size="sm" className="mt-1 h-auto p-0 text-xs"
-          onClick={() => setWorkspace('enroll')}>授权本机接收加密消息</Button>}
+          onClick={() => setWorkspace('enroll')}>授权此设备同步消息</Button>}
         <div className="relative mt-3">
           <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
           <Input
@@ -142,13 +142,14 @@ function ChatsView() {
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="搜索会话名称或最近消息…"
+            placeholder="搜索会话或最近消息…"
             aria-label="搜索会话名称或最近消息"
             aria-keyshortcuts="Meta+K Control+K"
             className="border-transparent bg-muted pl-9 pr-12 focus-visible:bg-card"
           />
           {search ? (
             <button
+              type="button"
               className="absolute right-2 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
               onClick={() => setSearch('')}
               aria-label="清除搜索"
@@ -170,7 +171,7 @@ function ChatsView() {
               role="tab"
               aria-selected={filter === key}
               onClick={() => setFilter(key)}
-              className={`rounded-lg py-1 text-xs font-bold transition-colors ${filter === key ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'}`}
+              className={`rounded-lg py-1.5 text-xs font-bold transition-all duration-150 ${filter === key ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'}`}
             >
               {label}
             </button>
@@ -186,12 +187,12 @@ function ChatsView() {
         ) : null}
         {!ready ? (
           <p role="status" className={styles.notice}>
-            <Loader2 size={14} className="animate-spin" aria-hidden="true" /> 正在读取本地目录…
+            <Loader2 size={14} className="animate-spin" aria-hidden="true" /> 正在加载会话…
           </p>
         ) : rooms.length === 0 ? (
           <div className={styles.empty}>
             <WaveLine className="mb-3 w-16 text-tide" />
-            <p className="text-sm font-semibold">这里风平浪静</p>
+            <p className="text-sm font-semibold">暂无会话</p>
             <p className="mt-1 text-xs leading-relaxed">可以发起私聊，也可以邀请朋友创建群聊。</p>
           </div>
         ) : ordered.length === 0 ? (
@@ -201,10 +202,13 @@ function ChatsView() {
             {ordered.map((room, index) => {
               const selected = active?.conversation_id === room.conversation_id
               const draft = readDraft(`lim.draft.${roomKey(identity, room.conversation_id)}`).trim()
-              const preview = previews[room.conversation_id]?.summary || defaultPreview(room)
+              const previewInfo = previews[room.conversation_id]
+              const preview = previewInfo?.summary || defaultPreview(room)
+              const timeLabel = formatListTime(previewInfo?.updatedAt)
+              const count = unread[room.conversation_id] ?? 0
               return (
                 <div key={room.conversation_id}>
-                  {index === 0 && pinnedCount > 0 && <div className={styles.sectionLabel}>置顶空间</div>}
+                  {index === 0 && pinnedCount > 0 && <div className={styles.sectionLabel}>置顶</div>}
                   {index === pinnedCount && pinnedCount > 0 && <div className={styles.sectionLabel}>会话</div>}
                   <NavLink
                     to={`/c/${room.conversation_id}`}
@@ -226,7 +230,7 @@ function ChatsView() {
                           </span>
                         )}
                       </div>
-                      <div className={styles.preview} title={draft || preview}>
+                      <div className={styles.preview} data-unread={count > 0} title={draft || preview}>
                         {draft ? (
                           <>
                             <span className="font-bold text-coral">[草稿] </span>
@@ -236,9 +240,9 @@ function ChatsView() {
                       </div>
                     </div>
                     <div className={styles.meta}>
-                      <span className={styles.time}>{PROFILE_LABEL[room.profile]}</span>
-                      {(unread[room.conversation_id] ?? 0) > 0 && (
-                        <span className="ml-auto mt-1 rounded-full bg-tide px-1.5 text-xs font-bold text-white" aria-label={`${unread[room.conversation_id]} 条未读消息`}>{unread[room.conversation_id] > 99 ? '99+' : unread[room.conversation_id]}</span>
+                      {timeLabel && <span className={styles.time} data-unread={count > 0}>{timeLabel}</span>}
+                      {count > 0 && (
+                        <span className={styles.unreadBadge} aria-label={`${count} 条未读消息`}>{count > 99 ? '99+' : count}</span>
                       )}
                     </div>
                   </NavLink>
@@ -248,7 +252,7 @@ function ChatsView() {
           </nav>
         )}
       </div>
-    </>
+    </div>
   )
 }
 
@@ -310,13 +314,13 @@ function ContactsView() {
   }
 
   return (
-    <>
-      <header className="px-5 pt-5 pb-3">
+    <div className={styles.panelView}>
+      <header className={styles.header}>
         <div className="flex items-center justify-between gap-2">
           <div>
             <h1 className="text-xl font-extrabold tracking-tight">联系人</h1>
             <p className="mt-0.5 text-xs font-medium text-muted-foreground">
-              {contactsReady ? `${contacts.length} 位联系人` : '正在同步通讯录…'}
+              {contactsReady ? `${contacts.length} 位联系人` : '正在加载…'}
             </p>
           </div>
         </div>
@@ -347,7 +351,7 @@ function ContactsView() {
         </nav>
         {contactsError && <div className="mx-4 my-2 rounded-xl bg-muted p-3">
           <p role="alert" className="text-xs text-destructive">{contactsError}</p>
-          <Button variant="link" size="sm" onClick={() => void refreshContacts()}>重试同步通讯录</Button>
+          <Button variant="link" size="sm" onClick={() => void refreshContacts()}>重试</Button>
         </div>}
         <nav className="mt-3" aria-label="我的联系人">
           {groups.map(([key, accounts]) => (
@@ -369,7 +373,7 @@ function ContactsView() {
                 : <p className="px-5 py-2 text-xs text-muted-foreground">没有更多匹配用户。</p>}
         </section>}
       </div>
-    </>
+    </div>
   )
 }
 
@@ -427,10 +431,9 @@ function SettingsView() {
   const { theme, toggle } = useTheme()
 
   return (
-    <>
-      <header className="px-5 pt-5 pb-3">
+    <div className={styles.panelView}>
+      <header className={styles.header}>
         <h1 className="text-xl font-extrabold tracking-tight">设置</h1>
-        <p className="mt-0.5 text-xs font-medium text-muted-foreground">外观 · 隐私 · 设备管理</p>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-6">
         <div className="flex items-center gap-3 rounded-2xl bg-muted p-3">
@@ -442,32 +445,32 @@ function SettingsView() {
           </span>
           <div className="min-w-0">
             <div className="truncate text-sm font-extrabold">{accountLabel(identity)}</div>
-            <div className="truncate text-xs text-muted-foreground">
-              {identity.username ? `@${identity.username}` : identity.device.slice(0, 12)}
-            </div>
+            {identity.username && (
+              <div className="truncate text-xs text-muted-foreground">@{identity.username}</div>
+            )}
           </div>
         </div>
 
-        <div className="mt-5 text-[11px] font-extrabold uppercase tracking-wider text-muted-foreground">外观</div>
+        <div className="mt-5 text-[11px] font-extrabold tracking-wider text-muted-foreground">外观</div>
         <div className="flex items-center justify-between gap-3 py-3">
           <div>
-            <div className="text-sm font-bold">潮汐主题</div>
-            <div className="text-xs text-muted-foreground">退潮（浅色）/ 涨潮（深色）</div>
+            <div className="text-sm font-bold">界面主题</div>
+            <div className="text-xs text-muted-foreground">选择浅色或深色界面</div>
           </div>
           <div className="grid grid-cols-2 gap-1 rounded-xl bg-muted p-1">
             <button type="button" onClick={() => { if (theme !== 'light') toggle() }}
-              className={`rounded-lg px-2.5 py-1 text-xs font-bold ${theme === 'light' ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground'}`}>
-              退潮
+              className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-all duration-150 ${theme === 'light' ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground'}`}>
+              浅色
             </button>
             <button type="button" onClick={() => { if (theme !== 'dark') toggle() }}
-              className={`rounded-lg px-2.5 py-1 text-xs font-bold ${theme === 'dark' ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground'}`}>
-              涨潮
+              className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-all duration-150 ${theme === 'dark' ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground'}`}>
+              深色
             </button>
           </div>
         </div>
         <Separator />
 
-        <div className="mt-4 text-[11px] font-extrabold uppercase tracking-wider text-muted-foreground">输入</div>
+        <div className="mt-4 text-[11px] font-extrabold tracking-wider text-muted-foreground">输入</div>
         <div className="flex items-center justify-between gap-3 py-3">
           <div>
             <div className="text-sm font-bold">Enter 发送消息</div>
@@ -478,9 +481,9 @@ function SettingsView() {
             role="switch"
             aria-checked={enterToSend}
             onClick={() => setEnterToSend(!enterToSend)}
-            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${enterToSend ? 'bg-tide' : 'bg-muted-foreground/30'}`}
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-200 ${enterToSend ? 'bg-tide' : 'bg-muted-foreground/30'}`}
           >
-            <span className={`inline-flex size-5 items-center justify-center rounded-full bg-white text-tide shadow-xs transition-transform ${enterToSend ? 'translate-x-5' : 'translate-x-0.5'}`}>
+            <span className={`inline-flex size-5 items-center justify-center rounded-full bg-white text-tide shadow-xs transition-transform duration-200 ease-out ${enterToSend ? 'translate-x-5' : 'translate-x-0.5'}`}>
               {enterToSend && <Check size={11} strokeWidth={3} />}
             </span>
           </button>
@@ -491,10 +494,10 @@ function SettingsView() {
         <Separator />
         <div className="mt-4 space-y-2">
           <Button variant="secondary" className="w-full justify-start" onClick={() => setWorkspace('devices')}>
-            <Monitor /> 管理已登录设备
+            <Monitor /> 账号与设备
           </Button>
           <Button variant="secondary" className="w-full justify-start" onClick={refresh}>
-            <RefreshCw /> 同步会话与联系人
+            <RefreshCw /> 刷新消息与联系人
           </Button>
           <Button variant="ghost" className="w-full justify-start text-coral hover:bg-coral/10 hover:text-coral"
             onClick={() => void logout()}>
@@ -502,13 +505,13 @@ function SettingsView() {
           </Button>
         </div>
       </div>
-    </>
+    </div>
   )
 }
 
 /** 左侧主面板：根据导轨切换会话目录、联系人与设置。 */
 export function Sidebar() {
-  const { nav, identity, status } = useChat()
+  const { nav, identity, status, setWorkspace } = useChat()
 
   return (
     <section className={styles.sidebar} aria-label="主导航面板">
@@ -516,18 +519,19 @@ export function Sidebar() {
       {nav === 'contacts' && <ContactsView />}
       {nav === 'settings' && <SettingsView />}
 
-      <div className={styles.device}>
+      <button type="button" className={styles.device} onClick={() => setWorkspace('devices')}>
         <span className={styles.deviceAvatar} aria-hidden="true">
           {avatarInitials(identity.display_name || identity.username || identity.device)}
         </span>
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 text-left">
           <strong className="block truncate text-[13px] font-bold">{accountLabel(identity)}</strong>
-          <small className={styles.deviceId} title={identity.device}>设备 {identity.device}</small>
+          {identity.username && <small className={styles.deviceHandle}>@{identity.username}</small>}
         </div>
-        <span className={styles.deviceBadge}>
-          {status.state === 'online' ? '在线' : status.state === 'blocked' ? '暂停' : '缓存'}
+        <span className={styles.deviceBadge} data-state={status.state}>
+          <i aria-hidden="true" />
+          {status.state === 'online' ? '在线' : status.state === 'blocked' ? '暂停' : '离线'}
         </span>
-      </div>
+      </button>
     </section>
   )
 }

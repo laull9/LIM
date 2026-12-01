@@ -48,6 +48,17 @@
   }
 }
 
+.brandMark {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  transition: transform 0.25s var(--ease-bounce);
+}
+
+.brandMark:hover {
+  transform: scale(1.06);
+}
+
 .nav {
   position: relative;
   z-index: 1;
@@ -67,22 +78,28 @@
   border-radius: 14px;
   color: var(--rail-fg);
   transition:
-    background-color 0.18s ease,
-    color 0.18s ease;
+    background-color 0.2s var(--ease-fluid),
+    color 0.2s var(--ease-fluid),
+    transform 0.16s var(--ease-spring);
   cursor: pointer;
 }
 
 .navBtn:hover {
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.08);
   color: #fff;
+}
+
+.navBtn:active {
+  transform: scale(0.92);
 }
 
 .navBtn[data-active="true"] {
   background: var(--tide);
   color: #fff;
+  box-shadow: 0 6px 18px color-mix(in oklab, var(--tide) 36%, transparent);
 }
 
-/* little tide-mark on the active item */
+/* active indicator on desktop rail */
 .navBtn[data-active="true"]::before {
   content: "";
   position: absolute;
@@ -93,22 +110,35 @@
   border-radius: 999px;
   background: var(--coral);
   transform: translateY(-50%);
+  animation: tide-pop 0.24s var(--ease-bounce) both;
+}
+
+.navIcon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.navLabel {
+  display: none;
 }
 
 .count {
   position: absolute;
-  top: 2px;
-  right: 2px;
+  top: -7px;
+  right: -9px;
   min-width: 16px;
   height: 16px;
   padding: 0 4px;
   border-radius: 999px;
   background: var(--coral);
   color: #fff;
-  font-size: 9px;
+  font-size: 9.5px;
   font-weight: 800;
   line-height: 16px;
   text-align: center;
+  animation: tide-pop 0.25s var(--ease-bounce) both;
 }
 
 .bottom {
@@ -129,15 +159,19 @@
   place-items: center;
   color: var(--rail-fg);
   cursor: pointer;
-  transition: all 0.18s ease;
+  transition: background-color 0.18s ease, color 0.18s ease, transform 0.22s var(--ease-bounce);
 }
 
 .themeBtn:hover {
   color: #fff;
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.08);
 }
 
-/* 当前设备头像按钮 */
+.themeBtn:active {
+  transform: scale(0.9) rotate(-18deg);
+}
+
+/* 账号头像按钮 */
 .avatarBtn {
   width: 38px;
   height: 38px;
@@ -151,7 +185,7 @@
   font-weight: 800;
   letter-spacing: 0.02em;
   cursor: pointer;
-  transition: transform 0.18s ease, box-shadow 0.18s ease;
+  transition: transform 0.18s var(--ease-spring), box-shadow 0.18s ease;
 }
 
 .avatarBtn:hover {
@@ -159,20 +193,100 @@
   box-shadow: 0 0 0 3px color-mix(in oklab, var(--tide) 35%, transparent);
 }
 
-@media (max-width: 720px) {
+.avatarBtn:active {
+  transform: scale(0.93);
+}
+
+/* 移动端底部导航栏 */
+@media (width < 768px) {
   .rail {
-    width: 56px;
-    padding: 12px 0;
+    width: 100%;
+    height: auto;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 12px calc(6px + env(safe-area-inset-bottom));
+    background: var(--card);
+    color: var(--muted-foreground);
+    border-top: 1px solid var(--border);
+    overflow: visible;
+  }
+
+  .tide,
+  .brandMark {
+    display: none;
+  }
+
+  .nav {
+    flex: 1;
+    flex-direction: row;
+    justify-content: space-around;
+    align-items: center;
+    gap: 4px;
+    margin-top: 0;
   }
 
   .navBtn {
-    width: 40px;
-    height: 40px;
-    border-radius: 12px;
+    flex: 1;
+    max-width: 84px;
+    height: 48px;
+    flex-direction: column;
+    gap: 3px;
+    border-radius: 14px;
+    color: var(--muted-foreground);
+  }
+
+  .navBtn:hover {
+    background: var(--muted);
+    color: var(--foreground);
+  }
+
+  .navBtn[data-active="true"] {
+    background: var(--accent);
+    color: var(--accent-foreground);
+    box-shadow: none;
   }
 
   .navBtn[data-active="true"]::before {
-    left: -9px;
+    display: none;
+  }
+
+  .navLabel {
+    display: block;
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1;
+  }
+
+  .count {
+    top: -5px;
+    right: -10px;
+  }
+
+  .bottom {
+    margin-top: 0;
+    margin-left: 6px;
+    padding-left: 8px;
+    border-left: 1px solid var(--border);
+    flex-direction: row;
+    gap: 6px;
+  }
+
+  .themeBtn {
+    width: 38px;
+    height: 38px;
+    color: var(--muted-foreground);
+  }
+
+  .themeBtn:hover {
+    background: var(--muted);
+    color: var(--foreground);
+  }
+
+  .avatarBtn {
+    width: 34px;
+    height: 34px;
+    font-size: 11px;
   }
 }
 

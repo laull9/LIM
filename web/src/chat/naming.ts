@@ -17,25 +17,48 @@ export function roomTitle(room: Conversation, ownAccount: string, remarks?: Read
 }
 
 export const TRUST_LABEL = {
-  tofu: '首次信任',
-  verified: '身份已核验',
-  changed: '身份发生变化，需重新核验',
+  tofu: '未核验',
+  verified: '已核验',
+  changed: '安全码已变更',
 } as const
 
-export const PROFILE_LABEL = { mls: '端到端加密 (MLS)', host: '宿主可读 (Host)' } as const
-
 export function roomSubtitle(room: Conversation, ownAccount: string) {
-  if (room.kind === 'system') return '系统通知 · 只读频道'
-  if (room.kind === 'self') return '私人随手记 · 多设备同步'
+  if (room.kind === 'system') return '系统通知'
+  if (room.kind === 'self') return '随时记录想法与文件'
   if (room.kind === 'direct') {
     const other = room.members?.find((member) => member.account !== ownAccount)
     if (other) return `@${other.username}`
   }
   if (room.kind === 'group') {
     const count = room.members?.length ?? 0
-    return count > 0 ? `${count} 位成员` : '小群'
+    return count > 0 ? `${count} 位成员` : '群聊'
   }
-  return `最新序号 #${room.last_seq}`
+  return '会话'
+}
+
+export function formatListTime(ts?: number) {
+  if (!ts) return ''
+  const date = new Date(ts)
+  const now = new Date()
+  const sameDay = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate()
+  if (sameDay) {
+    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  }
+  const yesterday = new Date(now)
+  yesterday.setDate(now.getDate() - 1)
+  if (
+    date.getFullYear() === yesterday.getFullYear()
+    && date.getMonth() === yesterday.getMonth()
+    && date.getDate() === yesterday.getDate()
+  ) {
+    return '昨天'
+  }
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${date.getMonth() + 1}/${date.getDate()}`
+  }
+  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`
 }
 
 export function avatarInitials(name: string) {

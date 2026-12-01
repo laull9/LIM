@@ -190,10 +190,11 @@ export function CallOverlay() {
         <div className={styles.name}>
           <p role="status">{status}</p>
           <h2 title={peerName}>{peerName}</h2>
-          <div className={styles.details}>
-            {room && <span className={styles.profile}>{room.profile === 'mls' ? 'MLS 会话' : 'Host 会话'}</span>}
-            {state.phase === 'active' && state.startedAt !== undefined && <CallClock startedAt={state.startedAt} />}
-          </div>
+          {state.phase === 'active' && state.startedAt !== undefined && (
+            <div className={styles.details}>
+              <CallClock startedAt={state.startedAt} />
+            </div>
+          )}
         </div>
         {state.phase === 'active' && <Button size="icon-sm" variant="ghost" aria-label="折叠通话" title="折叠通话"
           className="self-start" onClick={() => setCollapsedId(state.id)}><ChevronUp /></Button>}

@@ -2,7 +2,7 @@ import { ArrowLeft, Ban, ChevronRight, MessageSquare, Phone, ShieldCheck, Star, 
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { useChat } from '../chat/chat-context'
-import { avatarInitials, contactName, PROFILE_LABEL, roomColor, roomTitle, TRUST_LABEL } from '../chat/naming'
+import { avatarInitials, contactName, roomColor, roomTitle, TRUST_LABEL } from '../chat/naming'
 import { CONTACT_TEXT_LIMITS, explain, utf8Length } from '../chat/protocol'
 import type { Account, ContactEntry, ContactRequest } from '../chat/protocol'
 import { Button } from './ui/button'
@@ -56,7 +56,7 @@ function SharedGroups({ accountId }: { accountId?: string }) {
           <span className={styles.groupAvatar}><Users size={17} /></span>
           <span className={styles.rowIdentity}>
             <strong>{roomTitle(room, identity.account, remarks)}</strong>
-            <small>{room.members?.length ?? 0} 位成员 · {PROFILE_LABEL[room.profile]}</small>
+            <small>{room.members?.length ?? 0} 位成员</small>
           </span>
           <ChevronRight size={16} aria-hidden="true" />
         </button>
@@ -95,20 +95,20 @@ function ContactIdentity({ accountId }: { accountId: string }) {
   }
 
   return (
-    <Section title="MLS 身份安全码">
+    <Section title="安全码">
       <div className={styles.security}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className={`inline-flex items-center gap-2 text-sm font-bold ${known?.state === 'changed' ? 'text-destructive' : ''}`}>
-            <ShieldCheck size={17} /> {known ? TRUST_LABEL[known.state] : current ? '暂无可用身份安全码' : '正在读取身份…'}
+            <ShieldCheck size={17} /> {known ? TRUST_LABEL[known.state] : current ? '暂无安全码' : '加载中…'}
           </span>
-          {current && <Button size="sm" variant="ghost" disabled={busy} onClick={() => setCheck(check + 1)}>刷新安全码</Button>}
+          {current && <Button size="sm" variant="ghost" disabled={busy} onClick={() => setCheck(check + 1)}>刷新</Button>}
         </div>
         {known && <>
           <code className={styles.fingerprint}>{known.fingerprint.match(/.{1,4}/g)?.join(' ')}</code>
           {known.state !== 'verified' && <div className={styles.verify}>
-            <p>请通过其他可信渠道与对方比对安全码。</p>
+            <p>可当面或通过其他方式与对方核对安全码。</p>
             <Button variant="secondary" size="sm" disabled={!current || Boolean(current.issue) || busy}
-              onClick={() => void verify(known.fingerprint)}>已比对，标记为已核验</Button>
+              onClick={() => void verify(known.fingerprint)}>标记为已核验</Button>
           </div>}
         </>}
         {(issue || current?.issue) && <p role="alert" className="text-xs text-destructive">{issue || current?.issue}</p>}
@@ -183,7 +183,7 @@ function ContactCard({ account }: { account: ContactEntry }) {
           </label>
           <Button size="sm" type="submit" disabled={!dirty || tooLong || Boolean(busy)}>{busy === 'save' ? '保存中…' : '保存'}</Button>
         </form>
-        {tooLong && <p role="alert" className="mt-2 text-xs text-destructive">备注最多 48 字节，分组标签最多 32 字节。</p>}
+        {tooLong && <p role="alert" className="mt-2 text-xs text-destructive">备注或分组名称过长，请精简一些。</p>}
       </Section>
       <SharedGroups accountId={account.account} />
       <ContactIdentity accountId={account.account} />
@@ -266,7 +266,9 @@ function RequestForm({ account }: { account: Account }) {
                 placeholder="介绍一下自己" onChange={(event) => setNote(event.target.value)} />
             </label>
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <span className={`text-xs ${tooLong ? 'text-destructive' : 'text-muted-foreground'}`}>{bytes} / 160 字节</span>
+              <span className={`text-xs ${tooLong ? 'text-destructive' : 'text-muted-foreground'}`}>
+                {tooLong ? '附言过长，请精简一些' : note.trim() ? `${note.trim().length} 字` : ''}
+              </span>
               <Button type="submit" disabled={busy || tooLong || requestsAvailable !== true}>
                 <UserPlus /> {busy ? '正在发送…' : '发送申请'}
               </Button>

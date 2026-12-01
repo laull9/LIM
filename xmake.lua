@@ -1,6 +1,6 @@
 set_xmakever("3.1.2")
 set_project("lim")
-set_version("0.0.2")
+set_version("0.0.3")
 set_defaultmode("debug")
 add_rules("mode.debug", "mode.release")
 
@@ -9,7 +9,8 @@ if os.projectdir() == os.scriptdir() then
     add_rules("plugin.compile_commands.autoupdate", {outputdir = "build/ide", lsp = "clangd"})
 end
 
-add_requires("pkgconfig::sqlite3 >=3.37", "pkgconfig::libpq >=14", {system = true})
+add_requires("pkgconfig::sqlite3 >=3.37", {system = true})
+add_requires("libpq >=14.0")
 
 target("lim_core")
     set_kind("static")
@@ -22,7 +23,7 @@ target("lim_storage")
     set_languages("cxx23")
     set_warnings("allextra", "pedantic")
     add_deps("lim_core")
-    add_packages("pkgconfig::sqlite3", "pkgconfig::libpq")
+    add_packages("pkgconfig::sqlite3", "libpq")
     add_files("src/storage/public/*.cppm", {public = true})
     add_files("src/storage/*.cppm")
 

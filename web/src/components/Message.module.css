@@ -17,7 +17,6 @@
   display: flex;
   gap: 10px;
   padding: 2px 24px;
-  animation: tide-fade-in 0.22s ease both;
 }
 
 .row[data-own="true"] {
@@ -37,7 +36,7 @@
 .body {
   display: flex;
   flex-direction: column;
-  max-width: min(66%, 560px);
+  max-width: min(68%, 560px);
   min-width: 0;
 }
 
@@ -64,11 +63,14 @@
   word-break: break-word;
   background: var(--bubble-other);
   color: var(--bubble-other-fg);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.04);
+  animation: tide-bubble-in-other 0.24s var(--ease-spring) both;
 }
 
 .row[data-own="true"] .bubble {
   background: var(--bubble-own);
   color: var(--bubble-own-fg);
+  animation-name: tide-bubble-in-own;
 }
 
 /* flat "tail": sharpen the corner that faces the avatar, only on last-of-run */
@@ -171,20 +173,22 @@
   text-overflow: ellipsis;
 }
 
-/* ───────── hover actions ───────── */
+/* ───────── hover / tap actions ───────── */
 .actions {
   display: flex;
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border-radius: 10px;
+  border-radius: 11px;
   background: var(--card);
   border: 1px solid var(--border);
+  box-shadow: 0 4px 14px rgb(0 0 0 / 0.1);
   opacity: 0;
-  transform: translateY(2px);
+  pointer-events: none;
+  transform: translateY(3px) scale(0.95);
   transition:
-    opacity 0.15s ease,
-    transform 0.15s ease;
+    opacity 0.16s var(--ease-fluid),
+    transform 0.2s var(--ease-spring);
   align-self: center;
   flex-shrink: 0;
 }
@@ -192,7 +196,8 @@
 .row:hover .actions,
 .actions[data-open="true"] {
   opacity: 1;
-  transform: translateY(0);
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
 }
 
 .actionBtn {
@@ -203,12 +208,16 @@
   place-items: center;
   color: var(--muted-foreground);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease, transform 0.14s var(--ease-spring);
 }
 
 .actionBtn:hover {
   background: var(--accent);
   color: var(--accent-foreground);
+}
+
+.actionBtn:active {
+  transform: scale(0.9);
 }
 
 /* ───────── reactions ───────── */
@@ -232,12 +241,18 @@
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: border-color 0.15s ease, transform 0.16s var(--ease-bounce), background-color 0.15s ease;
   color: var(--foreground);
+  animation: tide-pop 0.22s var(--ease-bounce) both;
 }
 
 .reaction:hover {
   border-color: var(--tide);
+  transform: translateY(-1px);
+}
+
+.reaction:active {
+  transform: scale(0.93);
 }
 
 .reaction[data-mine="true"] {
@@ -251,7 +266,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 220px;
+  min-width: min(210px, 66vw);
   padding: 2px 2px 2px 0;
 }
 
@@ -264,6 +279,11 @@
   flex-shrink: 0;
   background: color-mix(in oklab, currentColor 12%, transparent);
   cursor: pointer;
+  transition: transform 0.15s var(--ease-spring), background-color 0.15s ease;
+}
+
+.playBtn:active {
+  transform: scale(0.92);
 }
 
 .row[data-own="true"] .playBtn {
@@ -307,6 +327,7 @@
   border-radius: 999px;
   background: currentColor;
   opacity: 0.35;
+  transition: opacity 0.14s ease, transform 0.14s ease;
 }
 
 .bar[data-played="true"] {
@@ -406,21 +427,22 @@
   gap: 3px;
   border-radius: 14px;
   overflow: hidden;
+  max-width: 100%;
 }
 
 .imgGrid[data-n="1"] {
   grid-template-columns: 1fr;
-  width: 320px;
+  width: min(320px, 72vw);
 }
 
 .imgGrid[data-n="2"] {
   grid-template-columns: 1fr 1fr;
-  width: 360px;
+  width: min(360px, 74vw);
 }
 
 .imgGrid[data-n="3"] {
   grid-template-columns: 1fr 1fr;
-  width: 340px;
+  width: min(340px, 74vw);
 }
 
 .imgGrid[data-n="3"] button:first-child {
@@ -430,7 +452,7 @@
 
 .imgGrid[data-n="4"] {
   grid-template-columns: 1fr 1fr;
-  width: 340px;
+  width: min(340px, 74vw);
 }
 
 .imgGrid button {
@@ -444,7 +466,7 @@
   color: var(--muted-foreground);
   font-size: 0.75rem;
   font-weight: 600;
-  transition: filter 0.2s;
+  transition: filter 0.2s ease, transform 0.2s var(--ease-spring);
 }
 
 .imgGrid button img {
@@ -452,6 +474,11 @@
   height: 100%;
   min-height: 0;
   object-fit: cover;
+  transition: transform 0.28s var(--ease-spring);
+}
+
+.imgGrid button:hover img {
+  transform: scale(1.03);
 }
 
 .imgGrid[data-n="1"] button {
@@ -519,26 +546,33 @@
 /* ───────── scroll-to-bottom button ───────── */
 .toBottom {
   position: absolute;
-  right: 20px;
-  bottom: 16px;
+  right: 16px;
+  bottom: 14px;
   display: flex;
   align-items: center;
   gap: 6px;
   height: 36px;
-  padding: 0 12px 0 10px;
+  padding: 0 13px 0 11px;
   border-radius: 999px;
   background: var(--card);
   color: var(--foreground);
   border: 1px solid var(--border);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 0.14);
   font-size: 12px;
   font-weight: 800;
   cursor: pointer;
-  animation: tide-fade-in 0.2s ease both;
+  transition: border-color 0.16s ease, transform 0.16s var(--ease-spring), box-shadow 0.16s ease;
+  animation: tide-pop 0.22s var(--ease-bounce) both;
   z-index: 5;
 }
 
 .toBottom:hover {
   border-color: var(--tide);
+  transform: translateY(-2px);
+}
+
+.toBottom:active {
+  transform: scale(0.95);
 }
 
 .pollOpt {
@@ -608,4 +642,40 @@
 
 .callRecord > :nth-child(3) {
   margin-left: auto;
+}
+
+@media (width < 768px) {
+  .row {
+    gap: 8px;
+    padding: 2px 12px;
+  }
+
+  .avatarSlot {
+    width: 30px;
+  }
+
+  .row[data-own="true"] .avatarSlot {
+    display: none;
+  }
+
+  .body {
+    max-width: 84%;
+  }
+
+  .day {
+    padding: 14px 12px 6px;
+  }
+
+  .system {
+    padding: 8px 12px;
+  }
+
+  .actions {
+    position: relative;
+  }
+
+  .toBottom {
+    right: 12px;
+    bottom: 12px;
+  }
 }

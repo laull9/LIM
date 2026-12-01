@@ -1,8 +1,8 @@
 import {
-  ArrowRight, Cable, Download, Eye, EyeOff, Fingerprint, Loader2, LogIn, Monitor,
+  ArrowRight, Download, Eye, EyeOff, Fingerprint, Loader2, LogIn, Monitor,
   TriangleAlert, X,
 } from 'lucide-react'
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { Button } from './components/ui/button'
 import { Input } from './components/ui/input'
@@ -141,19 +141,16 @@ function Connect({ issue, enterAccount, enterDevice }: {
           <WaveMark size={40} />
           <span>
             <strong>LIM</strong>
-            <small>潮汐同步的本地即时消息</small>
+            <small>即时消息</small>
           </span>
         </span>
 
         <div className={styles.claim}>
           <WaveLine className="mb-6 w-24 text-tide" />
           <h1>找到朋友，<br />继续聊天。</h1>
-          <p>使用同一账号，可以在电脑和手机之间继续阅读。加密会话会提示你授权新设备。</p>
+          <p>在电脑和手机间同步对话，随时与朋友保持联系。</p>
         </div>
 
-        <div className={styles.caption}>
-          <Cable size={16} aria-hidden="true" /> 连接当前 LIM 服务
-        </div>
         <WaveStack className={styles.waves} />
       </section>
 
@@ -262,11 +259,11 @@ function PasswordEntry({ mode, usernameOnly, emailAvailable, enter, close }: {
     }
     const passwordBytes = utf8Length(password)
     if (passwordBytes < 8 || passwordBytes > 128) {
-      invalid('password', '密码需要 8–128 个 UTF-8 字节，一个汉字通常占 3 个字节。')
+      invalid('password', '密码长度需为 8 至 128 位。')
       return
     }
     if (display && utf8Length(display) > 48) {
-      invalid('display-name', '昵称最多 48 个 UTF-8 字节，约 16 个汉字。')
+      invalid('display-name', '昵称过长，请控制在 16 个字以内。')
       return
     }
     const controller = new AbortController()
@@ -309,7 +306,7 @@ function PasswordEntry({ mode, usernameOnly, emailAvailable, enter, close }: {
       <label htmlFor="password">密码</label>
       <div className={styles.token}>
         <Input id="password" name="password" autoComplete={registration ? 'new-password' : 'current-password'}
-          placeholder={registration ? '8–128 个 UTF-8 字节' : '输入密码'} type={visible ? 'text' : 'password'}
+          placeholder={registration ? '至少 8 位密码' : '输入密码'} type={visible ? 'text' : 'password'}
           {...fieldError('password')} />
         <Button type="button" variant="ghost" size="icon" aria-label={visible ? '隐藏密码' : '显示密码'}
           aria-pressed={visible} onClick={() => setVisible(!visible)}>
@@ -407,10 +404,10 @@ function Panel({ title, children, close }: { title: string; children: ReactNode;
   }, [])
   return (
     <dialog ref={dialog} aria-label={title} onCancel={(event) => { event.preventDefault(); close() }}
-      className="fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none items-center justify-center bg-transparent p-4 open:flex backdrop:bg-black/45 backdrop:backdrop-blur-sm"
+      className={styles.dialog}
       onMouseDown={(event) => { if (event.target === event.currentTarget) close() }}>
-      <section
-        className="max-h-[min(80dvh,680px)] w-full max-w-lg overflow-y-auto rounded-3xl border border-border bg-card p-5 text-foreground shadow-2xl">
+      <section className={styles.dialogSheet}>
+        <div className={styles.sheetHandle} aria-hidden="true" />
         <header className="mb-4 flex items-center justify-between gap-4">
           <h2 className="text-lg font-extrabold tracking-tight">{title}</h2>
           <Button variant="ghost" size="icon" onClick={close} aria-label="关闭"><X /></Button>
@@ -430,7 +427,6 @@ function NewChatPanel({ mode, close }: { mode: 'new' | 'group' | 'add-friend'; c
   const { normalized, result, retrySearch } = useAccountSearch(client, identity.generation, query)
   const [selected, setSelected] = useState<Account[]>([])
   const [title, setTitle] = useState('')
-  const [profile, setProfile] = useState<'mls' | 'host'>('mls')
   const [busy, setBusy] = useState(false)
   const [issue, setIssue] = useState('')
 
@@ -453,13 +449,13 @@ function NewChatPanel({ mode, close }: { mode: 'new' | 'group' | 'add-friend'; c
   async function create() {
     if (busy || selected.length < (group ? 2 : 1)) return
     if (group && (!title.trim() || utf8Length(title.trim()) > 64)) {
-      setIssue('请填写群名称，最多 64 个 UTF-8 字节，约 21 个汉字。')
+      setIssue('请填写群名称，最多约 20 个字。')
       return
     }
     setBusy(true)
     setIssue('')
     try {
-      await createChat(selected.map((user) => user.account), group ? title.trim() : undefined, profile)
+      await createChat(selected.map((user) => user.account), group ? title.trim() : undefined)
       close()
     } catch (error) {
       setIssue(explain(error))
@@ -496,7 +492,7 @@ function NewChatPanel({ mode, close }: { mode: 'new' | 'group' | 'add-friend'; c
           const disabled = busy || (group && selected.length >= 255 && !chosen) || (mode === 'new' && blocked)
           return (
           <button key={user.account} disabled={disabled} type="button" aria-pressed={findingFriend ? undefined : chosen} onClick={() => toggle(user)}
-            className="flex w-full items-center justify-between gap-3 border-b border-border px-3 py-2.5 text-left last:border-b-0 hover:bg-accent">
+            className="flex w-full items-center justify-between gap-3 border-b border-border px-3 py-2.5 text-left transition-colors last:border-b-0 hover:bg-accent active:bg-accent/80">
             <span className="min-w-0">
               <strong className="block truncate text-sm">{contactName(user, remarks)}</strong>
               <small className="block truncate text-xs text-muted-foreground">@{user.username}</small>
@@ -505,7 +501,7 @@ function NewChatPanel({ mode, close }: { mode: 'new' | 'group' | 'add-friend'; c
               blocked ? '已拉黑'
                 : contacts.some((entry) => entry.account === user.account) ? '已是好友'
                   : outgoingRequests.some((entry) => entry.to_account === user.account && entry.status === 'pending') ? '已申请' : '加好友'
-            }</small> : <span className={`grid size-5 place-items-center rounded-full border ${chosen ? 'border-tide bg-tide text-white' : 'border-border'}`}>
+            }</small> : <span className={`grid size-5 place-items-center rounded-full border transition-all duration-150 ${chosen ? 'scale-105 border-tide bg-tide text-white' : 'border-border'}`}>
               {chosen ? '✓' : ''}
             </span>}
           </button>
@@ -516,26 +512,13 @@ function NewChatPanel({ mode, close }: { mode: 'new' | 'group' | 'add-friend'; c
         <div className="mt-3 flex flex-wrap gap-1.5">
           {selected.map((user) => (
             <button key={user.account} type="button" onClick={() => toggle(user)}
-              className="rounded-full bg-accent px-2.5 py-1 text-xs font-bold">
+              className="rounded-full bg-accent px-2.5 py-1 text-xs font-bold transition-transform active:scale-95">
               {contactName(user, remarks)} ×
             </button>
           ))}
         </div>
       )}
       {!findingFriend && <>
-      <fieldset className="mt-4 grid gap-1.5" disabled={busy}>
-        <legend className="mb-1.5 text-xs font-bold">会话模式</legend>
-        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-border px-3 py-2 text-xs">
-          <input type="radio" name="chat-profile" checked={profile === 'mls'}
-            onChange={() => setProfile('mls')} className="mt-0.5 accent-tide" />
-          <span><strong className="block">端到端加密 (MLS)</strong>正文由获授权的成员设备解密。</span>
-        </label>
-        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-border px-3 py-2 text-xs">
-          <input type="radio" name="chat-profile" checked={profile === 'host'}
-            onChange={() => setProfile('host')} className="mt-0.5 accent-tide" />
-          <span><strong className="block">宿主可读 (Host)</strong>服务端可读取正文与附件。</span>
-        </label>
-      </fieldset>
       {issue && <p role="alert" className="mt-3 text-xs font-bold text-destructive">{issue}</p>}
       <Button type="button" className="mt-4 w-full justify-between" disabled={busy || selected.length < (group ? 2 : 1) || (group && !title.trim())}
         onClick={() => void create()}>
@@ -608,12 +591,12 @@ function DevicesPanel({ close, enroll }: { close: () => void; enroll: boolean })
     <Panel title="账号与设备" close={close}>
       <div className="rounded-2xl bg-muted p-3 text-sm">
         <strong className="block font-extrabold">{identity.display_name || (identity.username ? `@${identity.username}` : '受控设备')}</strong>
-        <span className="mt-0.5 block break-all font-mono text-[10px] text-muted-foreground">{identity.account}</span>
+        {identity.username && <span className="mt-0.5 block truncate text-xs text-muted-foreground">@{identity.username}</span>}
       </div>
-      <nav aria-label="账号设置" className="mt-3 flex flex-wrap gap-1">
+      <nav aria-label="账号设置" className="mt-3 flex flex-wrap gap-1.5">
         <Button size="sm" variant={section === 'devices' ? 'default' : 'secondary'} aria-pressed={section === 'devices'} onClick={() => setSection('devices')}>设备管理</Button>
         {identity.username && <Button size="sm" variant={section === 'logins' ? 'default' : 'secondary'} aria-pressed={section === 'logins'} onClick={() => setSection('logins')}>登录方式</Button>}
-        <Button size="sm" variant={section === 'enroll' ? 'default' : 'secondary'} aria-pressed={section === 'enroll'} onClick={() => setSection('enroll')}>加密授权</Button>
+        <Button size="sm" variant={section === 'enroll' ? 'default' : 'secondary'} aria-pressed={section === 'enroll'} onClick={() => setSection('enroll')}>设备授权</Button>
       </nav>
       {section === 'logins' ? <LoginMethods /> : section === 'enroll' ? <DeviceEnrollment devices={devices ?? []} refreshDevices={load} /> : <>
       <div className="mt-3 max-h-72 overflow-y-auto rounded-xl border border-border">
@@ -628,37 +611,39 @@ function DevicesPanel({ close, enroll }: { close: () => void; enroll: boolean })
             <Monitor size={18} className="shrink-0 text-muted-foreground" aria-hidden="true" />
             <div className="min-w-0 flex-1">
               <strong className="block truncate text-sm">{device.name}</strong>
-              <small className="block truncate font-mono text-[10px] text-muted-foreground">{device.device_id}</small>
+              <small className="block truncate text-[11px] text-muted-foreground">
+                {device.last_seen ? `最近活跃 ${new Date(device.last_seen * 1000).toLocaleDateString('zh-CN')}` : '已登录'}
+              </small>
             </div>
             {device.device_id === identity.device && <span className="rounded-full bg-tide/15 px-2 py-0.5 text-[10px] font-bold text-tide">当前</span>}
             {device.revoked
-              ? <span className="text-[10px] font-bold text-destructive">已撤销</span>
+              ? <span className="text-[10px] font-bold text-destructive">已移除</span>
               : <Button size="sm" variant="ghost" disabled={Boolean(busy)}
-                onClick={() => { setConfirmClear(false); setRevoke(device) }}>撤销</Button>}
+                onClick={() => { setConfirmClear(false); setRevoke(device) }}>移除</Button>}
           </div>
         ))}
       </div>
       {revoke && <div className="mt-3 grid gap-2 rounded-xl border border-border p-3 text-sm">
-        <p>撤销「{revoke.name}」后，这台设备将退出登录，加密会话需要更新群密钥。</p>
+        <p>移除「{revoke.name}」后，这台设备将退出登录。</p>
         <div className="flex gap-2">
           <Button variant="secondary" size="sm" disabled={Boolean(busy)} onClick={() => setRevoke(null)}>取消</Button>
-          <Button variant="destructive" size="sm" disabled={Boolean(busy)} onClick={() => void remove(revoke)}>确认撤销设备</Button>
+          <Button variant="destructive" size="sm" disabled={Boolean(busy)} onClick={() => void remove(revoke)}>确认移除</Button>
         </div>
       </div>}
       {issue && <p role="alert" className="mt-3 text-xs font-bold text-destructive">{issue}</p>}
       <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-        退出后保留此账号在本机的消息和设备身份，方便下次登录。
+        普通退出会保留本机消息，方便下次直接继续阅读。
       </p>
       <div className="mt-4 flex flex-col gap-2">
         <Button variant="secondary" disabled={Boolean(busy)} onClick={() => { setBusy('logout'); void logout() }}><LogIn /> 退出当前登录</Button>
         {confirmClear ? <div className="grid gap-2 rounded-xl border border-border p-3 text-sm">
-          <p>将删除此账号在本浏览器的消息、草稿、待发消息和 MLS 密钥。若这里保存着唯一的身份签发密钥，清除后将无法再用它授权新设备。</p>
+          <p>将删除此账号在本浏览器的聊天记录与草稿。如果这是唯一已授权的设备，清除后将无法再授权新设备。</p>
           <div className="flex gap-2">
             <Button variant="secondary" size="sm" disabled={Boolean(busy)} onClick={() => setConfirmClear(false)}>取消</Button>
             <Button variant="destructive" size="sm" disabled={Boolean(busy)} onClick={() => void logoutAndClear()}>确认退出并清除</Button>
           </div>
         </div> : <Button variant="ghost" className="justify-start text-destructive" disabled={Boolean(busy)}
-          onClick={() => { setRevoke(null); setConfirmClear(true) }}>退出并清除此账号的本机数据</Button>}
+          onClick={() => { setRevoke(null); setConfirmClear(true) }}>退出并清除本机数据</Button>}
       </div>
       </>}
     </Panel>
@@ -708,7 +693,7 @@ function LightboxOverlay() {
   const waiting = streamVideo ? !current : loading
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/80 p-6 backdrop-blur-sm"
+      className={styles.lightbox}
       onMouseDown={(event) => { if (event.target === event.currentTarget) setLightbox(null) }}
     >
       <div className="mb-3 flex w-full max-w-4xl items-center justify-between gap-3 text-white">
@@ -729,18 +714,18 @@ function LightboxOverlay() {
       {failed === lightbox.mediaId && (
         <p role="alert" className="mb-2 text-sm text-white">媒体下载失败，请重试。</p>
       )}
-      <div className="flex max-h-[82dvh] max-w-[92vw] items-center justify-center">
+      <div className={styles.lightboxStage}>
         {(!source || current?.failed) ? (
           <div role="status" className="inline-flex items-center gap-2 text-sm font-bold text-white/80">
             {waiting ? <><Loader2 size={16} className="animate-spin" /> 正在加载媒体…</>
               : lightbox.kind === 'video' ? '无法预览此视频，可下载后播放。' : '无法加载图片'}
           </div>
         ) : lightbox.kind === 'image' ? (
-          <img src={source} alt={lightbox.name} className="max-h-[82dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl" />
+          <img src={source} alt={lightbox.name} className="max-h-[82dvh] max-w-[94vw] rounded-2xl object-contain shadow-2xl" />
         ) : (
           <video src={source} controls autoPlay playsInline
             onError={() => setPlayback({ media: lightbox, failed: true })}
-            className="max-h-[82dvh] max-w-[92vw] rounded-2xl bg-black shadow-2xl" />
+            className="max-h-[82dvh] max-w-[94vw] rounded-2xl bg-black shadow-2xl" />
         )}
       </div>
     </div>
@@ -771,7 +756,9 @@ function Shell() {
     <div className={styles.app} data-detail-open={showChat || (showContacts && Boolean(contactSelection))}>
       <CallOverlay />
       <div className={styles.workArea}>
-        <Rail />
+        <div className={styles.railSlot}>
+          <Rail />
+        </div>
         <div className={styles.sidebarSlot}>
           <Sidebar />
         </div>
@@ -779,30 +766,30 @@ function Shell() {
         <main className={styles.main}>
           {showChat && status.state === 'offline' && (
             <div className={styles.banner}>
-              <i aria-hidden="true" /> 潮汐暂时退去 · 缓存仍可阅读，消息会排队等待发送
+              <i aria-hidden="true" /> 当前离线 · 可继续查看消息，新消息将在联网后发送
             </div>
           )}
 
           {showContacts ? <ContactView /> : showChat && active ? (
-            <Fragment key={active.conversation_id}>
+            <div key={active.conversation_id} className={styles.chatPane}>
               <ChatHeader />
               {issue && (
                 <div className={styles.notice} role="status">
                   <TriangleAlert size={16} aria-hidden="true" />
                   <span>{issue}</span>
-                  <Button size="sm" variant="secondary" onClick={retry}>重试同步</Button>
+                  <Button size="sm" variant="secondary" onClick={retry}>重试</Button>
                 </div>
               )}
               {sendIssue && sendIssue !== issue && (
                 <div className={styles.notice} role="status">
                   <TriangleAlert size={16} aria-hidden="true" />
                   <span>{sendIssue}</span>
-                  <Button size="sm" variant="secondary" onClick={() => setInfoOpen(true)}>打开会话信息</Button>
+                  <Button size="sm" variant="secondary" onClick={() => setInfoOpen(true)}>查看详情</Button>
                 </div>
               )}
               <MessageList />
               <Composer />
-            </Fragment>
+            </div>
           ) : (
             <EmptyRoom />
           )}

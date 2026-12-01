@@ -24,14 +24,20 @@ function observePage(page, issues) {
   }
 }
 
-async function rpc(method, params, token) {
-  const response = await fetch(origin + '/rpc', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) },
-    body: JSON.stringify({ jsonrpc: '2.0', id: crypto.randomUUID(), method, params }),
-  })
-  const body = await response.json()
-  assert.ok(body.result, JSON.stringify(body.error))
-  return body.result
+async function rpc(method, params, token, { retryOnOverload = false } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch(origin + '/rpc', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) },
+      body: JSON.stringify({ jsonrpc: '2.0', id: crypto.randomUUID(), method, params }),
+    })
+    const body = await response.json()
+    if (retryOnOverload && attempt < 3 && response.status === 503 && body.code === 'overloaded' && body.retryable) {
+      await pause(1_000)
+      continue
+    }
+    assert.ok(body.result, `${method} returned HTTP ${response.status}: ${JSON.stringify(body.error ?? body)}`)
+    return body.result
+  }
 }
 
 async function until(description, read) {
@@ -193,13 +199,13 @@ async function verifyEnrollment(browser, primary, issues, signInNewDevice = (pag
   const device = await browser.newPage()
   observePage(device, issues)
   await signInNewDevice(device)
-  await button(device, '授权本机接收加密消息').click()
+  await button(device, '授权此设备同步消息').click()
   await button(device, '生成申请码').click()
   const code = await device.getByLabel('设备手动码').innerText()
   const qr = await device.getByAltText('用于设备授权的二维码').getAttribute('src')
 
   await accountMenu(primary, '账号与设备')
-  await button(primary, '加密授权').click()
+  await button(primary, '设备授权').click()
   await primary.evaluate((src) => {
     navigator.mediaDevices.getUserMedia = async () => {
       const image = new Image()
@@ -225,7 +231,7 @@ async function verifyEnrollment(browser, primary, issues, signInNewDevice = (pag
   await primary.waitForFunction((code) => document.querySelector('#device-authorization-code').value === code, code)
   await primary.waitForFunction(() => window.testCameraTrack?.readyState === 'ended')
   await button(primary, '签发授权码').click()
-  await device.getByLabel('2. 填入登记设备签发的授权码').fill(await primary.getByLabel('设备手动码').innerText())
+  await device.getByLabel('2. 填入原设备生成的授权码').fill(await primary.getByLabel('设备手动码').innerText())
   await button(device, '导入授权码').click()
   await device.getByText('本机已获授权', { exact: true }).waitFor()
   await device.getByRole('status').getByText(/授权已导入/).waitFor()
@@ -457,26 +463,40 @@ try {
   await button(mobile, '创建群聊').click()
   await dialog(mobile).getByLabel('群名称').waitFor()
   await button(dialog(mobile), '关闭').click()
+  const alicePage = await browser.newPage()
+  observePage(alicePage, issues)
+  await login(alicePage, 'alice')
+  await alicePage.close()
+
   await button(desktop, '创建群聊').click()
   await desktop.getByLabel('群名称').fill('协作群')
   await pick(desktop, 'alice')
   assert.ok(await button(dialog(desktop), '创建群聊').isDisabled())
   await pick(desktop, 'bob')
-  await dialog(desktop).getByRole('radio', { name: /宿主可读/ }).check()
+  assert.equal(await dialog(desktop).getByRole('radio').count(), 0)
   await button(dialog(desktop), '创建群聊').click()
   await desktop.getByRole('heading', { name: '协作群' }).waitFor()
 
-  const conversation_id = new URL(desktop.url()).pathname.split('/').at(-1)
-  const room = { generation: owner.generation, conversation_id }
+  const sender = (await auth(desktop)).access_token
   const reader = await rpc('account.login', {
-    generation: room.generation, username: 'bob', password,
+    generation: owner.generation, username: 'bob', password,
     device_id: crypto.randomUUID(), device_name: '另一台阅读设备',
   })
   assert.equal(reader.account, (await auth(mobile)).account)
-  const sender = (await auth(desktop)).access_token
+  const { users } = await rpc('account.search', { generation: owner.generation, query: 'alice' }, sender)
+  const alice = users.find((entry) => entry.username === 'alice')
+  assert.ok(alice)
+  const readingGroup = await rpc('conversation.start', {
+    generation: owner.generation,
+    account_ids: [alice.account, reader.account],
+    title: '阅读进度群',
+  }, sender)
+  const conversation_id = readingGroup.conversation_id
+  const room = { generation: owner.generation, conversation_id }
   for (let number = 1; number <= 115; number++) {
+    // Seeding while clients sync can hit the server's admission limit. Retries keep the message key.
     await rpc('message.send', { ...room, client_message_id: crypto.randomUUID(), content_type: 'text/plain',
-      text: '阅读定位 ' + number }, sender)
+      text: '阅读定位 ' + number }, sender, { retryOnOverload: true })
   }
   await rpc('conversation.read', { ...room, through: '30' }, reader.access_token)
   const readPosition = async () => {
@@ -484,7 +504,7 @@ try {
     return Number(result.conversations.find((entry) => entry.conversation_id === conversation_id).read_seq)
   }
   await mobile.reload()
-  const group = mobile.getByRole('link', { name: /协作群/ })
+  const group = mobile.getByRole('link', { name: /阅读进度群/ })
   await group.getByLabel('85 条未读消息').waitFor()
   await group.click()
   await until('首条未读 #31 应在可视区', () => visibleMessage(mobile, 31))

@@ -155,6 +155,7 @@ export const MessageBubble = memo(function MessageBubble({
   } = useChat()
   const [copied, setCopied] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
+  const [tapped, setTapped] = useState(false)
   const roomId = active?.conversation_id ?? ''
   const { download, failed } = useMediaDownload(roomId)
   const isSystemRoom = active?.kind === 'system'
@@ -170,7 +171,7 @@ export const MessageBubble = memo(function MessageBubble({
               <span className="grid size-6 place-items-center rounded-lg bg-coral/15"><Bell size={13} /></span>
               <span>{msg.rich.title || '系统消息'}</span>
               <span className="ml-auto font-mono text-[10px] text-muted-foreground">
-                {formatClock(msg.ts)} {msg.seq ? `· #${msg.seq}` : ''}
+                {formatClock(msg.ts)}
               </span>
             </div>
             <p className="mt-2 text-sm leading-relaxed text-foreground">
@@ -284,7 +285,7 @@ export const MessageBubble = memo(function MessageBubble({
     if (msg.rich?.kind === 'file') {
       const file = msg.rich.file
       return (
-        <div className="min-w-[230px] py-0.5">
+        <div className="min-w-[min(220px,68vw)] py-0.5">
           <div className="flex items-center gap-3">
             <span
               className="grid size-11 shrink-0 place-items-center rounded-xl text-white"
@@ -338,7 +339,7 @@ export const MessageBubble = memo(function MessageBubble({
     if (msg.rich?.kind === 'location') {
       const loc = msg.rich.location
       return (
-        <div className="min-w-[240px]">
+        <div className="min-w-[min(230px,68vw)]">
           <div className={`relative h-24 overflow-hidden rounded-xl ${own ? 'bg-white/15' : 'bg-accent'}`}>
             <svg viewBox="0 0 260 112" className="absolute inset-0 size-full" preserveAspectRatio="none" aria-hidden="true">
               <path d="M0 70 C 40 40, 80 40, 120 70 S 200 100, 260 70 V112 H0 Z" fill="var(--tide)" opacity=".35" />
@@ -366,8 +367,8 @@ export const MessageBubble = memo(function MessageBubble({
       let totalVotes = 0
       for (const voters of msg.pollVotes.values()) totalVotes += voters.length
       return (
-        <div className="min-w-[250px]">
-          <div className="text-[10px] font-extrabold uppercase tracking-wider opacity-75">投票</div>
+        <div className="min-w-[min(230px,68vw)]">
+          <div className="text-[10px] font-extrabold tracking-wider opacity-75">投票</div>
           <div className="mb-2 mt-0.5 text-sm font-extrabold">{poll.question}</div>
           <div className="space-y-1.5">
             {poll.options.map((opt, idx) => {
@@ -393,7 +394,7 @@ export const MessageBubble = memo(function MessageBubble({
               )
             })}
           </div>
-          <div className="mt-2 text-[11px] opacity-75">{totalVotes} 票 · 点击选项实时投票</div>
+          <div className="mt-2 text-[11px] opacity-75">{totalVotes} 人已投</div>
         </div>
       )
     }
@@ -424,6 +425,11 @@ export const MessageBubble = memo(function MessageBubble({
           data-json={msg.kind === 'raw_json'}
           data-media={isMediaOnly}
           data-mention={mentionedMe}
+          onClick={(event) => {
+            if (pendingItem) return
+            if ((event.target as HTMLElement).closest('button, a, input')) return
+            setTapped((current) => !current)
+          }}
         >
           {msg.pinned && (
             <span className="absolute -right-1 -top-2 grid size-5 place-items-center rounded-full bg-amber text-white shadow-xs">
@@ -436,7 +442,7 @@ export const MessageBubble = memo(function MessageBubble({
               className={styles.quote}
               onClick={() => onJump(msg.replyTo!.seq)}
             >
-              <div className={styles.quoteName}>{msg.replyTo.sender} · #{msg.replyTo.seq}</div>
+              <div className={styles.quoteName}>{msg.replyTo.sender}</div>
               <div className={styles.quoteText}>{msg.replyTo.preview}</div>
             </button>
           )}
@@ -488,7 +494,6 @@ export const MessageBubble = memo(function MessageBubble({
             ) : (
               <>
                 <span>{formatClock(msg.ts)}</span>
-                <span>· #{msg.seq}</span>
                 {own && <CheckCheck size={12} className="text-kelp" aria-hidden="true" />}
               </>
             )}
@@ -497,7 +502,7 @@ export const MessageBubble = memo(function MessageBubble({
       </div>
 
       {!pendingItem && (
-        <div className={styles.actions} data-open={menuOpen}>
+        <div className={styles.actions} data-open={menuOpen || tapped}>
           {!readOnlyRoom && msg.seq && (
             <>
               <Popover onOpenChange={setMenuOpen}>

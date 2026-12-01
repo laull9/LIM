@@ -5,14 +5,14 @@ import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import { useChat } from '../chat/chat-context'
-import { avatarInitials, PROFILE_LABEL, roomColor, roomSubtitle, roomTitle } from '../chat/naming'
+import { avatarInitials, roomColor, roomSubtitle, roomTitle } from '../chat/naming'
 
-const LABEL = { online: '已连接', offline: '离线缓存', loading: '同步中', blocked: '同步暂停' } as const
+const STATUS_LABEL = { offline: '离线', loading: '同步中', blocked: '已暂停' } as const
 
-/** 会话头部：专属头像、标题、会话内搜索、同步状态与信息面板开关。 */
+/** 会话头部：头像、标题、搜索、通话与信息面板开关。 */
 export function ChatHeader() {
   const {
-    active, identity, status, realtime, closeRoom, refresh, infoOpen, setInfoOpen, retry,
+    active, identity, status, closeRoom, refresh, infoOpen, setInfoOpen, retry,
     chatSearchOpen, setChatSearchOpen, chatSearch, setChatSearch, visibleMessages, remarks,
   } = useChat()
   const searchButton = useRef<HTMLButtonElement>(null)
@@ -28,20 +28,20 @@ export function ChatHeader() {
   }
 
   return (
-    <header className="shrink-0 border-b border-border bg-card">
-      <div className="flex h-[68px] items-center gap-3 px-4 sm:px-5">
-        <Button variant="ghost" size="icon" className="md:hidden" onClick={closeRoom} aria-label="返回会话列表">
+    <header className="shrink-0 border-b border-border bg-card pt-[env(safe-area-inset-top)]">
+      <div className="flex h-[58px] items-center gap-2.5 px-3 sm:px-5 md:h-[68px] md:gap-3">
+        <Button variant="ghost" size="icon" className="-ml-1 md:hidden" onClick={closeRoom} aria-label="返回会话列表">
           <ArrowLeft />
         </Button>
 
         <span
-          className="grid size-[42px] shrink-0 place-items-center text-white"
+          className="grid size-[38px] shrink-0 place-items-center text-white transition-transform duration-150 md:size-[42px]"
           style={{ background: bg, borderRadius: active.kind === 'direct' ? 999 : 14 }}
           aria-hidden="true"
         >
-          {active.kind === 'system' ? <Bell size={19} />
-            : active.kind === 'self' ? <Bookmark size={19} />
-              : active.kind === 'group' ? <Users size={19} />
+          {active.kind === 'system' ? <Bell size={18} />
+            : active.kind === 'self' ? <Bookmark size={18} />
+              : active.kind === 'group' ? <Users size={18} />
                 : <span className="text-sm font-extrabold">{avatarInitials(title)}</span>}
         </span>
 
@@ -54,23 +54,25 @@ export function ChatHeader() {
               </span>
             )}
           </div>
-          <div className="mt-0.5 truncate text-xs font-semibold text-muted-foreground">
-            {PROFILE_LABEL[active.profile]} · {roomSubtitle(active, identity.account)}
+          <div className="mt-0.5 truncate text-xs font-medium text-muted-foreground">
+            {roomSubtitle(active, identity.account)}
           </div>
         </div>
 
-        <span
-          className="hidden items-center gap-1.5 rounded-full border border-border bg-muted px-2.5 py-1 text-[11px] font-bold text-muted-foreground sm:inline-flex"
-          data-state={status.state}
-          role="status"
-        >
-          <i
-            className="size-1.5 rounded-full"
-            style={{ background: status.state === 'online' ? 'var(--kelp)' : status.state === 'blocked' ? 'var(--coral)' : 'var(--amber)' }}
-            aria-hidden="true"
-          />
-          {status.state === 'online' ? (realtime ? '实时推送' : '轮询同步') : LABEL[status.state]}
-        </span>
+        {status.state !== 'online' && (
+          <span
+            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted px-2.5 py-1 text-[11px] font-bold text-muted-foreground"
+            data-state={status.state}
+            role="status"
+          >
+            <i
+              className="size-1.5 rounded-full"
+              style={{ background: status.state === 'blocked' ? 'var(--coral)' : 'var(--amber)' }}
+              aria-hidden="true"
+            />
+            {STATUS_LABEL[status.state]}
+          </span>
+        )}
 
         <div className="relative flex items-center gap-0.5">
           <CallButton conversation={active} />
@@ -94,7 +96,7 @@ export function ChatHeader() {
                   <RotateCcw className="size-[18px]" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>重试同步</TooltipContent>
+              <TooltipContent>重试</TooltipContent>
             </Tooltip>
           )}
           <Tooltip>
@@ -104,7 +106,7 @@ export function ChatHeader() {
                 <RefreshCw className="size-[18px]" />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>刷新目录</TooltipContent>
+            <TooltipContent>刷新</TooltipContent>
           </Tooltip>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -120,16 +122,19 @@ export function ChatHeader() {
       </div>
 
       {chatSearchOpen && (
-        <div className="flex items-center gap-2 border-t border-border bg-muted/40 px-4 py-2">
-          <Search size={14} className="text-muted-foreground" />
+        <div
+          className="flex items-center gap-2 border-t border-border bg-muted/40 px-3 py-2 sm:px-4"
+          style={{ animation: 'tide-fade-in 0.18s var(--ease-spring) both' }}
+        >
+          <Search size={14} className="shrink-0 text-muted-foreground" />
           <Input
             autoFocus
             value={chatSearch}
             aria-label="搜索本会话已加载的消息"
             onChange={(event) => setChatSearch(event.target.value)}
             onKeyDown={(event) => { if (event.key === 'Escape' && !event.nativeEvent.isComposing) closeSearch() }}
-            placeholder="在当前会话已加载消息中搜索…"
-            className="h-8 border-transparent bg-card text-xs"
+            placeholder="搜索消息…"
+            className="h-9 border-transparent bg-card text-sm md:h-8 md:text-xs"
           />
           {chatSearch.trim() && (
             <span role="status" className="shrink-0 text-[11px] font-bold text-muted-foreground">

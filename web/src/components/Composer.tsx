@@ -193,8 +193,7 @@ export function Composer() {
         return
       }
       if (file.size > mediaLimit) {
-        const limit = active?.profile === 'mls' ? '20 MB 上限（含 16 字节加密开销）' : '20 MB 上限'
-        setIssue(`「${file.name}」超过${limit}。`)
+        setIssue(`「${file.name}」超过 20 MB 上限。`)
         return
       }
     }
@@ -494,7 +493,7 @@ export function Composer() {
       <div className={styles.wrap}>
         <div className="flex items-center justify-center gap-2 rounded-2xl border border-border bg-card px-4 py-3 text-xs font-bold text-muted-foreground">
           <Bell size={15} className="text-coral" aria-hidden="true" />
-          系统消息频道为只读通知，服务端会在账号登录、设备变更时自动推送提醒。
+          系统通知频道，无法回复。
         </div>
       </div>
     )
@@ -541,7 +540,7 @@ export function Composer() {
 
         {/* 待发媒体预览 */}
         {attachment && (
-          <div className="flex items-center gap-2.5 px-3.5 pt-3">
+          <div className="flex items-center gap-2.5 px-3.5 pt-3" style={{ animation: 'tide-fade-in 0.18s var(--ease-spring) both' }}>
             {attachment.kind === 'images' ? (
               <div className="flex flex-wrap gap-2">
                 {attachment.files.map((entry, idx) => (
@@ -678,7 +677,7 @@ export function Composer() {
                   </TooltipTrigger>
                   <TooltipContent>表情</TooltipContent>
                 </Tooltip>
-                <PopoverContent side="top" align="start" className="w-80 p-2">
+                <PopoverContent side="top" align="start" className="w-[min(20rem,calc(100vw-24px))] p-2">
                   <div className="mb-2 grid grid-cols-5 gap-1 rounded-lg bg-muted p-1">
                     {EMOJI_TABS.map((tabName) => (
                       <button
@@ -730,7 +729,7 @@ export function Composer() {
                     <FileUp /> 文件
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
-                  <DropdownMenuLabel>富交互卡片</DropdownMenuLabel>
+                  <DropdownMenuLabel>更多</DropdownMenuLabel>
                   <DropdownMenuItem onSelect={() => setModal('code')}>
                     <Code /> 代码片段
                   </DropdownMenuItem>
@@ -824,14 +823,14 @@ export function Composer() {
         )}
       </div>
 
-      <div className={styles.hint}>
+      <div className={styles.hint} data-has-alert={oversized || Boolean(issue || voiceRecorder.recordingError || sendIssue) || undefined}>
         <span data-error={oversized || Boolean(issue || voiceRecorder.recordingError || sendIssue)}>
-          {issue || voiceRecorder.recordingError || sendIssue || (oversized ? '正文超过 64 KiB，无法发送。' : status.state === 'offline' ? '离线消息会排队，联网后自动发送。' : (
-            <>
+          {issue || voiceRecorder.recordingError || sendIssue || (oversized ? '消息内容过长，请精简后再发。' : status.state === 'offline' ? '当前离线，消息将在联网后自动发送。' : (
+            <span className={styles.desktopHint}>
               {enterToSend ? <><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</>
                 : <><kbd>Ctrl/⌘</kbd>+<kbd>Enter</kbd> 发送 · <kbd>Enter</kbd> 换行</>}
-              {canAttach && ' · 支持拖拽或粘贴照片/视频/文件'}
-            </>
+              {canAttach && ' · 可拖拽或粘贴媒体'}
+            </span>
           ))}
         </span>
         <span>{value.length > 0 && `${value.length} 字`}</span>
@@ -839,15 +838,16 @@ export function Composer() {
 
       {/* 代码片段弹窗 */}
       {modal === 'code' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+        <div className={styles.modalBackdrop}
           onMouseDown={(event) => { if (event.target === event.currentTarget) setModal('none') }}>
-          <section className="w-full max-w-lg rounded-3xl border border-border bg-card p-5 shadow-2xl">
+          <section className={`${styles.modalSheet} max-w-lg`}>
+            <div className={styles.modalHandle} aria-hidden="true" />
             <header className="mb-3 flex items-center justify-between">
               <h3 className="text-base font-extrabold">发送代码片段</h3>
               <Button variant="ghost" size="icon-sm" onClick={() => setModal('none')} aria-label="关闭"><X /></Button>
             </header>
             <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <div>
                   <label className="text-xs font-bold">语言</label>
                   <Input value={codeLang} onChange={(e) => setCodeLang(e.target.value)} placeholder="tsx / cpp / sql" className="mt-1" />
@@ -864,7 +864,7 @@ export function Composer() {
                   value={codeBody}
                   onChange={(e) => setCodeBody(e.target.value)}
                   placeholder="粘贴或输入代码…"
-                  className="mt-1 w-full rounded-xl border border-border bg-muted p-3 font-mono text-xs outline-none focus:border-tide"
+                  className="mt-1 w-full rounded-xl border border-border bg-muted p-3 font-mono text-sm outline-none focus:border-tide md:text-xs"
                 />
               </div>
               <div className="flex justify-end gap-2">
@@ -880,9 +880,10 @@ export function Composer() {
 
       {/* 分享位置弹窗 */}
       {modal === 'location' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+        <div className={styles.modalBackdrop}
           onMouseDown={(event) => { if (event.target === event.currentTarget) setModal('none') }}>
-          <section className="w-full max-w-md rounded-3xl border border-border bg-card p-5 shadow-2xl">
+          <section className={`${styles.modalSheet} max-w-md`}>
+            <div className={styles.modalHandle} aria-hidden="true" />
             <header className="mb-3 flex items-center justify-between">
               <h3 className="text-base font-extrabold">分享位置</h3>
               <Button variant="ghost" size="icon-sm" onClick={() => setModal('none')} aria-label="关闭"><X /></Button>
@@ -890,11 +891,11 @@ export function Composer() {
             <div className="space-y-3">
               <Button type="button" variant="secondary" className="w-full justify-center" disabled={locating} onClick={locateMe}>
                 {locating ? <Loader2 size={14} className="animate-spin" /> : <LocateFixed size={14} />}
-                {locating ? '正在获取定位…' : '使用浏览器当前位置'}
+                {locating ? '正在获取定位…' : '使用当前位置'}
               </Button>
               <div>
                 <label className="text-xs font-bold">地点名称</label>
-                <Input value={locName} onChange={(e) => setLocName(e.target.value)} placeholder="例如：厦门 · 白城沙滩" className="mt-1" />
+                <Input value={locName} onChange={(e) => setLocName(e.target.value)} placeholder="例如：白城沙滩" className="mt-1" />
               </div>
               <div>
                 <label className="text-xs font-bold">详细地址</label>
@@ -913,9 +914,10 @@ export function Composer() {
 
       {/* 发起投票弹窗 */}
       {modal === 'poll' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+        <div className={styles.modalBackdrop}
           onMouseDown={(event) => { if (event.target === event.currentTarget) setModal('none') }}>
-          <section className="w-full max-w-md rounded-3xl border border-border bg-card p-5 shadow-2xl">
+          <section className={`${styles.modalSheet} max-w-md`}>
+            <div className={styles.modalHandle} aria-hidden="true" />
             <header className="mb-3 flex items-center justify-between">
               <h3 className="text-base font-extrabold">发起投票</h3>
               <Button variant="ghost" size="icon-sm" onClick={() => setModal('none')} aria-label="关闭"><X /></Button>

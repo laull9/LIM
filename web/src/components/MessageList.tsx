@@ -26,10 +26,11 @@ function ListHeader({ context }: { context?: ListContext }) {
     <div className="flex flex-col items-center justify-center py-5 text-muted-foreground">
       {loading ? (
         <span className="inline-flex items-center gap-2 text-xs font-bold">
-          <Loader2 size={14} className="animate-spin" /> 正在打捞更早的消息…
+          <Loader2 size={14} className="animate-spin" /> 加载更早的消息…
         </span>
       ) : canLoadOlder ? (
         <button
+          type="button"
           className="text-[11px] font-bold opacity-70 transition-opacity hover:opacity-100"
           onClick={load}
         >
@@ -38,7 +39,7 @@ function ListHeader({ context }: { context?: ListContext }) {
       ) : (
         <div className="flex flex-col items-center gap-2 py-6">
           <WaveLine className="w-20 text-tide" />
-          <span className="text-xs font-bold">这里是潮水的起点 · 没有更早的消息了</span>
+          <span className="text-xs font-bold">没有更早的消息了</span>
         </div>
       )}
     </div>
@@ -68,13 +69,13 @@ function EmptyPlaceholder() {
   )
   return (
     <div className="flex h-full flex-col items-center justify-center px-8 text-center">
-      <svg viewBox="0 0 160 80" className="mb-4 w-40" aria-hidden="true">
+      <svg viewBox="0 0 160 80" className="mb-4 w-40" style={{ animation: 'tide-wave-drift 6s ease-in-out infinite alternate' }} aria-hidden="true">
         <path d="M0 40c13-14 27-14 40 0s27 14 40 0 27-14 40 0 27 14 40 0" fill="none" stroke="var(--tide)" strokeWidth="3" strokeLinecap="round" />
         <path d="M0 58c13-14 27-14 40 0s27 14 40 0 27-14 40 0 27 14 40 0" fill="none" stroke="var(--coral)" strokeWidth="3" strokeLinecap="round" opacity=".8" />
       </svg>
-      <h3 className="text-base font-extrabold">新的潮汐，从这里开始</h3>
+      <h3 className="text-base font-extrabold">开始聊天吧</h3>
       <p className="mt-1 max-w-xs text-sm leading-relaxed text-muted-foreground">
-        可以发送文字、语音、照片、视频或文件。离线时可先发送文字，联网后自动投递。
+        发一条消息，或分享照片、语音与文件。
       </p>
     </div>
   )
@@ -86,8 +87,8 @@ export function MessageList() {
   const { timelineReady, timelineError, position, active, readSeq, locatedSeq, visibleMessages, chatSearch, status } = useChat()
   const waiting = !timelineReady || readSeq === undefined || (!visibleMessages.length && !chatSearch && status.state !== 'blocked' && active
     && (!position || BigInt(position.after) < BigInt(active.last_seq)))
-  if (waiting && !timelineError) return <p role="status" className="m-auto text-xs text-muted-foreground">正在读取本机消息…</p>
-  if (timelineError) return <p role="alert" className="m-auto text-sm text-destructive">无法读取本机消息，请重试同步。</p>
+  if (waiting && !timelineError) return <p role="status" className="m-auto text-xs text-muted-foreground">加载中…</p>
+  if (timelineError) return <p role="alert" className="m-auto text-sm text-destructive">消息加载失败，请重试。</p>
   return <RoomTimeline key={active?.conversation_id + '/' + (locatedSeq ?? '')} initialRead={readSeq ?? '0'} />
 }
 
