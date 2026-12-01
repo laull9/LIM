@@ -724,7 +724,7 @@ Task<> Routes::mls(Request& request, Response& response, MlsRoute route) {
         co_return;
     }
 #ifdef LIM_GRPC_RPC
-    if (route == MlsRoute::Catalog && native_grpc_) {
+    if (route == MlsRoute::Catalog && config_.grpc_port) {
         response.add_header("LIM-RPC-Transport", "grpc-web");
     }
 #endif
