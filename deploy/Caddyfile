@@ -4,7 +4,7 @@
 }
 
 :8080 {
-	@backend path /rpc /v1 /v1/* /health/live /health/ready
+	@backend path /rpc /lim.rpc.v1.Chat/* /v1 /v1/* /health/live /health/ready
 	handle @backend {
 		reverse_proxy 127.0.0.1:{$LIM_BACKEND_PORT}
 	}

@@ -8,7 +8,7 @@ import { Button } from './ui/button'
 import { Separator } from './ui/separator'
 import { WaveStack } from './WaveDecor'
 import { useChat } from '../chat/chat-context'
-import { useMediaDownload, useMediaUrl } from '../chat/media'
+import { useMediaDownload, useMediaPreview } from '../chat/media'
 import { avatarInitials, contactName, PROFILE_LABEL, roomColor, roomSubtitle, roomTitle, TRUST_LABEL } from '../chat/naming'
 import { explain } from '../chat/protocol'
 import { formatBytes, summarizeProjected } from '../chat/rich-message'
@@ -33,11 +33,10 @@ function Row({ label, value, mono = true, title }: { label: string; value: strin
 }
 
 function MediaTile({ roomId, item, onOpen }: { roomId: string; item: ProjectedMediaItem; onOpen: () => void }) {
-  const { url, loading, error } = useMediaUrl(roomId, item.media.mediaId, {
-    encryption: item.media.encryption, mimeType: item.media.mime,
-  })
+  const { ref, url, loading, error } = useMediaPreview(roomId, item.media)
   return (
     <button
+      ref={ref}
       type="button"
       onClick={onOpen}
       className="group relative aspect-square overflow-hidden rounded-lg bg-muted text-left"
@@ -50,7 +49,7 @@ function MediaTile({ roomId, item, onOpen }: { roomId: string; item: ProjectedMe
           : <span className="grid size-full place-items-center text-[10px] font-bold text-muted-foreground">{loading ? '加载…' : '图片'}</span>
       ) : (
         <div className="relative grid size-full place-items-center bg-black/80 text-white">
-          {url && <video src={url} muted className="size-full object-cover opacity-75" />}
+          {url && <img src={url} alt="" className="size-full object-cover opacity-75" />}
           <span className="absolute inset-0 grid place-items-center">
             <Film size={20} />
           </span>
@@ -197,12 +196,9 @@ export function InfoPanel() {
                       roomId={id}
                       item={item}
                       onOpen={() => setLightbox({
+                        ...item.media,
                         roomId: id,
-                        mediaId: item.media.mediaId,
                         kind: item.kind,
-                        name: item.media.name,
-                        mime: item.media.mime,
-                        encryption: item.media.encryption,
                       })}
                     />
                   ))}

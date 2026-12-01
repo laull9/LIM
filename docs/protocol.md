@@ -46,6 +46,7 @@
 | `POST /v1/key-packages`、`POST /v1/key-packages/claim` | 一次性 KeyPackage 上传或按账号领取 | 原子入库（每设备最多 64 个）或一次性发放不重领 |
 | `POST /v1/conversations/{id}/commits`、`GET /v1/conversations/{id}/welcome` | MLS 成员/换钥变更（带 `expected_epoch`）或查询本设备 Welcome | 原子写入 `event.mls_commit`、推进 epoch、发布 Welcome 并解除 `rekey_required` |
 | `POST /v1/conversations/{id}/media`、`/media-uploads*`、`GET .../media/{media_id}` | 单次上传（≤512 KiB）、分块上传（总上限 20 MiB）与按需 Range 下载 | 媒体元数据或 `200`/`206` 媒体字节流（严格白名单 `inline`，SVG 强制 `attachment`） |
+| `GET /v1/conversations/{id}/media-uploads/{media_id}` | 本上传人的续传状态。MLS 还绑定上传设备 | `{ "complete": false, "received": [0, 2] }` |
 | `GET /v1/rtc/ice-servers` | HTTP 头 `LIM-Generation` | 返回 STUN 配置与 coturn 兼容的短期 HMAC-SHA1 TURN 凭据 |
 | `GET /health/live`、`GET /health/ready` | 本地管理监听 | 进程存活、数据库与接单状态 |
 
@@ -54,6 +55,14 @@
 WebSocket 建连后先检查 Origin 并下发一次性 `session.challenge`，客户端在 5 秒且最多 2 帧内提交 `session.authenticate`，通过后得到 `session.ready` 与当前代次。支持 `ping`/`pong`，60 秒无活动关闭。每连接待发提示上限 32 条或 32 KiB，全局 2 MiB，慢连接自动回收。
 
 回执示例：`{"v":1,"type":"message.accepted","request_id":"r42","recovery_generation":"01900000-0000-4000-8000-000000000004","conversation_id":"01900000-0000-4000-8000-000000000001","conversation_seq":"42","replayed":false}`。
+
+## 图片、视频与续传
+
+上传初始化应答的 `resume: true` 表示可以查询服务端持有的块序号。分块编号从 0 开始。客户端同页重试时保留上传 ID 和原字节，确认完成后再写入消息。废弃的未完成上传保留 24 小时，可由服务端例行清理。
+
+富消息保留 `mediaId`、`name`、`mime` 和 `size`，可附上小图或视频封面的 `preview`。预览长边最多 512 px，最多 64 KiB。早期消息可以没有预览。MLS 将可显示元数据和解密参数放在消息密文内。
+
+新版 MLS 视频的 `videoEncryption.alg` 为 `AES-256-GCM-CHUNKED-v1`。每个密文块由最多 262144 字节的原文和 16 字节的 GCM 标签组成。12 字节 nonce 由随机 8 字节前缀和大端块序号构成。认证数据由两个大端 `uint32` 组成，依次为版本 `1` 和原文件字节数。播放前按需获取并验证单独的块。旧 `encryption.alg = AES-256-GCM` 的整件视频仍可在点击后读取。
 
 ## 提交与重试
 

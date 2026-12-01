@@ -183,6 +183,8 @@ class SqlStore final : public Store {
                                      Sequence now) override;
     Result<void> put_media_chunk(const Session& session, Id conversation, Id media_id,
                                  Sequence chunk_index, std::span<const std::byte> data) override;
+    Result<MediaUploadProgress> media_upload_progress(const Session& session, Id conversation,
+                                                     Id media_id) override;
     Result<MediaMeta> complete_media_upload(const Session& session, Id conversation, Id media_id,
                                             Sequence expected_chunks) override;
     Result<StoredMedia> get_media(const Session& session, Id conversation, Id media_id) override;

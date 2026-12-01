@@ -120,6 +120,12 @@ def main():
         port = server_port(lim_server)
         alice = register(port, "alice", "爱丽丝", password)
         bob = register(port, "bob", "鲍勃", password)
+        # Calls default to contacts_only, so the demo pair must be mutual contacts to ring.
+        for owner, peer in ((alice, bob), (bob, alice)):
+            rpc(port, owner["access_token"], "contact.add", {
+                "generation": owner["generation"],
+                "account_id": peer["account"],
+            })
         room = rpc(port, alice["access_token"], "conversation.start", {
             "generation": alice["generation"],
             "account_ids": [bob["account"]],

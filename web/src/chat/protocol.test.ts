@@ -206,17 +206,59 @@ describe('address book RPC', () => {
       const headers = new Headers(fetch.mock.calls[0][1]?.headers)
       expect(headers.get('Authorization')).toBe(`Bearer ${token}`)
       expect(headers.get('LIM-Generation')).toBe(generation)
+      await expect(client.iceServers(generation, signal)).resolves.toEqual(ice_servers)
+      expect(fetch).toHaveBeenCalledOnce()
+      const nextGeneration = crypto.randomUUID()
       fetch.mockResolvedValueOnce(Response.json({ code: 'not_found' }, { status: 404 }))
-      await expect(client.iceServers(generation, signal)).resolves.toEqual([])
+      await expect(client.iceServers(nextGeneration, signal)).resolves.toEqual([])
       fetch.mockResolvedValueOnce(Response.json({ ice_servers: [{ urls: [] }], ttl_seconds: 600 }))
-      await expect(client.iceServers(generation, signal)).rejects.toMatchObject({ kind: 'invalid_response' })
+      await expect(client.iceServers(nextGeneration, signal)).rejects.toMatchObject({ kind: 'invalid_response' })
     } finally {
       vi.unstubAllGlobals()
     }
   })
 })
 
-describe('media downloads', () => {
+describe('media transfers', () => {
+  it('reuses the upload ID and sends only missing chunks after an interrupted upload', async () => {
+    const client = new LimClient(token)
+    const room = crypto.randomUUID()
+    const id = crypto.randomUUID()
+    const blob = new Blob([new Uint8Array(800 * 1024)])
+    const signal = new AbortController().signal
+    const retried: number[] = []
+    let resumed = false
+    const network = vi.fn<typeof globalThis.fetch>(async (url, options) => {
+      const path = String(url)
+      const chunk = /\/chunks\/(\d+)$/.exec(path)
+      if (chunk) {
+        const index = Number(chunk[1])
+        if (resumed) retried.push(index)
+        if (!resumed && index !== 0) return Response.json({ code: 'invalid_argument' }, { status: 400 })
+        return new Response()
+      }
+      if (path.endsWith('/complete')) {
+        return Response.json({ media_id: id, conversation_id: room, mime_type: 'video/mp4',
+          filename: 'clip.mp4', size: blob.size })
+      }
+      if (path.endsWith(`/${id}`) && options?.method === undefined) {
+        return Response.json({ complete: false, received: [0] })
+      }
+      return Response.json({ media_id: id, chunk_size: 384 * 1024, max_bytes: MAX_MEDIA_BYTES, resume: true })
+    })
+    vi.stubGlobal('fetch', network)
+    try {
+      const upload = () => client.uploadMedia(generation, room, blob, 'clip.mp4', 'video/mp4', signal)
+      await expect(upload()).rejects.toMatchObject({ kind: 'invalid_argument' })
+      resumed = true
+      await expect(upload()).resolves.toMatchObject({ media_id: id, size: blob.size })
+      expect(retried.sort()).toEqual([1, 2])
+      expect(network.mock.calls.filter(([url]) => String(url).endsWith('/media-uploads'))).toHaveLength(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   const chunkSize = 2 * 1024 * 1024
   const client = new LimClient(token)
   const mime = 'audio/ogg'

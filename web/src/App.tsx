@@ -25,6 +25,7 @@ import { useAccountSearch } from './chat/contacts'
 import { ChatProvider } from './chat/store'
 import { useChat } from './chat/chat-context'
 import { useMediaDownload, useMediaUrl } from './chat/media'
+import { openVideoStream } from './chat/video-stream'
 import {
   AUTH_STORAGE_KEY, clearSavedAuth, connectAccount, identityFromAuth, loadSavedAuth, rememberAccountDevice,
   rotateAuth, saveAuth, validEmail,
@@ -674,10 +675,23 @@ function Workspace() {
 }
 
 function LightboxOverlay() {
-  const { lightbox, setLightbox } = useChat()
+  const { client, identity, lightbox, setLightbox } = useChat()
   const { download, failed } = useMediaDownload(lightbox?.roomId ?? '')
-  const mediaOptions = { encryption: lightbox?.encryption, mimeType: lightbox?.mime }
-  const { url, loading } = useMediaUrl(lightbox?.roomId, lightbox?.mediaId, mediaOptions)
+  const mediaOptions = { encryption: lightbox?.encryption, mimeType: lightbox?.mime,
+    video: lightbox?.kind === 'video' ? lightbox : undefined }
+  const streamVideo = lightbox?.kind === 'video' && !lightbox.encryption
+  const { url, loading } = useMediaUrl(lightbox?.roomId, streamVideo ? undefined : lightbox?.mediaId, mediaOptions)
+  const [playback, setPlayback] = useState<{ media: typeof lightbox; url?: string; failed?: boolean }>()
+
+  useEffect(() => {
+    if (!lightbox || !streamVideo) return
+    const controller = new AbortController()
+    void openVideoStream(client, identity.generation, lightbox.roomId, lightbox, controller.signal).then(
+      (url) => { if (!controller.signal.aborted) setPlayback({ media: lightbox, url }) },
+      () => { if (!controller.signal.aborted) setPlayback({ media: lightbox, failed: true }) },
+    )
+    return () => controller.abort()
+  }, [client, identity.generation, lightbox, streamVideo])
 
   useEffect(() => {
     if (!lightbox) return
@@ -689,6 +703,9 @@ function LightboxOverlay() {
   }, [lightbox, setLightbox])
 
   if (!lightbox) return null
+  const current = playback?.media === lightbox ? playback : undefined
+  const source = streamVideo ? current?.url : url
+  const waiting = streamVideo ? !current : loading
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/80 p-6 backdrop-blur-sm"
@@ -713,14 +730,17 @@ function LightboxOverlay() {
         <p role="alert" className="mb-2 text-sm text-white">媒体下载失败，请重试。</p>
       )}
       <div className="flex max-h-[82dvh] max-w-[92vw] items-center justify-center">
-        {!url ? (
+        {(!source || current?.failed) ? (
           <div role="status" className="inline-flex items-center gap-2 text-sm font-bold text-white/80">
-            {loading ? <><Loader2 size={16} className="animate-spin" /> 正在加载媒体…</> : '无法加载媒体'}
+            {waiting ? <><Loader2 size={16} className="animate-spin" /> 正在加载媒体…</>
+              : lightbox.kind === 'video' ? '无法预览此视频，可下载后播放。' : '无法加载图片'}
           </div>
         ) : lightbox.kind === 'image' ? (
-          <img src={url} alt={lightbox.name} className="max-h-[82dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl" />
+          <img src={source} alt={lightbox.name} className="max-h-[82dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl" />
         ) : (
-          <video src={url} controls autoPlay playsInline className="max-h-[82dvh] max-w-[92vw] rounded-2xl bg-black shadow-2xl" />
+          <video src={source} controls autoPlay playsInline
+            onError={() => setPlayback({ media: lightbox, failed: true })}
+            className="max-h-[82dvh] max-w-[92vw] rounded-2xl bg-black shadow-2xl" />
         )}
       </div>
     </div>

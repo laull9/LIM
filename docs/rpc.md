@@ -130,3 +130,14 @@ SQLite 路径以配置文件所在目录为基准。PostgreSQL 改用 `{"backend
 | 65,536 B | 87,643 B | 65,593 B | 1.34× |
 
 小正文中，字段名、字符串 UUID 和请求关联信封的固定开销明显。大正文主要由 Base64 增加传输字节。gRPC 具备生成的强类型客户端、HTTP/2 多路复用和流式调用，适合二进制补齐与长期订阅。两条传输路线都受数据库提交和写事务竞争约束。表中只有编码体积，实际延迟、吞吐和 RSS 以同库、同数据、同连接复用条件的压测为准。 [Protobuf 编码](https://protobuf.dev/programming-guides/encoding/) · [gRPC HTTP/2 帧](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md) · [gRPC 性能指南](https://grpc.io/docs/guides/performance/)
+
+## gRPC
+
+源码构建和容器默认启用原生 gRPC 与二进制 gRPC-Web。源码构建需提供 `grpc++ >= 1.51`、`protobuf >= 3.21`、zlib，以及与库版本对应的 `protoc` 和 `grpc_cpp_plugin`。Ubuntu 24.04 的系统包使用 libstdc++，LIM 构建使用 `--runtimes=stdc++_shared`。macOS 可用 Homebrew 提供的 gRPC。需要构建仅含旧传输的独立服务时使用 `--grpc_rpc=n`。
+
+Web 通过现有 HTTP 端口访问 gRPC-Web。原生 gRPC 绑定 `127.0.0.1`，默认由系统分配空闲端口并在启动日志中输出。需要固定端口时，可在 `lim.json` 顶层设置 `"grpc_port": 7401`。跨主机调用原生 gRPC 时使用终止 TLS 的 HTTP/2 代理。仓库的 Caddy 和 Vite 已将 `/lim.rpc.v1.Chat/*` 转交原有 HTTP 端口。
+
+- [lim_rpc.proto](../apps/server/grpc/lim_rpc.proto) 定义 `SendMessage`、`ReadEvents` 和 `ListConversations`。调用携带 `authorization: Bearer <token>`。UUID 使用 16 字节，序号用 `uint64` 承载 LIM 的非负 63 位序号。
+- Web 请求目录后读取 `LIM-RPC-Transport: grpc-web`，支持该能力时切换三个 RPC。入口缺失时仍可使用 v1。鉴权、过期游标、代次错误会直接返回。跨协议重试使用相同 `client_message_id` 和原正文。
+- Host 文本及 JSON 补齐页达到 4 KiB 时可协商 gzip。`lim-code`、`lim-retryable` 和 `lim-sequence` 在错误 trailers 中保留业务语义。账号、管理和 MLS 控制沿用 v1。
+- 更新协议后可运行 `pnpm --dir web gen:rpc` 更新 Web 生成文件。用 `python3 -B tests/integration/run_grpc.py <server> --backend sqlite` 或 `--backend postgresql` 验证原生及 Web 入口，需要 `grpcurl`、`protoc` 和 Python `protobuf`。

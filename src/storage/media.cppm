@@ -201,6 +201,36 @@ Result<MediaMeta> SqlStore::complete_media_upload(const Session& session, Id con
     });
 }
 
+Result<MediaUploadProgress> SqlStore::media_upload_progress(const Session& session, Id conversation,
+                                                           Id media_id) {
+    return transact(TransactionMode::Read, [&]() -> Result<MediaUploadProgress> {
+        const auto room = authorized_room(session, conversation);
+        if (!room) {
+            return std::unexpected(room.error());
+        }
+        if (const auto allowed = allow_media_upload(*room); !allowed) {
+            return std::unexpected(allowed.error());
+        }
+        auto media = db_->query(R"SQL(
+            SELECT uploader_account, uploader_device, complete FROM lim_media
+            WHERE id = $1 AND conversation = $2
+        )SQL", {blob(media_id), blob(conversation)});
+        if (!media->next() || decode_id(media->bytes(0)) != session.account ||
+            (room->group_instance_id && decode_id(media->bytes(1)) != session.device)) {
+            return fail(Error::NotFoundOrForbidden);
+        }
+        MediaUploadProgress progress{media->integer(2) != 0, {}};
+        media.reset();
+        auto chunks = db_->query(R"SQL(
+            SELECT chunk_index FROM lim_media_chunk WHERE media = $1 ORDER BY chunk_index
+        )SQL", {blob(media_id)});
+        while (chunks->next()) {
+            progress.received.push_back(chunks->integer(0));
+        }
+        return progress;
+    });
+}
+
 Result<MediaMeta> SqlStore::media_meta(Id conversation, Id media_id) {
     auto media = db_->query(R"SQL(
         SELECT mime_type, filename, size_bytes, created_at

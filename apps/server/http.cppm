@@ -40,6 +40,9 @@ import lim.server.rate;
 import lim.server.rpc;
 import lim.server.rtc;
 import lim.server.websocket;
+#ifdef LIM_GRPC_RPC
+import lim.server.grpc_transport;
+#endif
 import lim.storage;
 
 export namespace lim::server {
@@ -279,9 +282,40 @@ class Routes {
 
     void stop_and_wait() {
         requests_.stop();
+#ifdef LIM_GRPC_RPC
+        native_grpc_.reset();
+#endif
         hub_.stop();
         requests_.wait();
     }
+
+#ifdef LIM_GRPC_RPC
+    void start_grpc() {
+        if (!config_.grpc_port) {
+            return;
+        }
+        native_grpc_ = std::make_unique<NativeGrpc>(store_, config_, hub_, rate_, server_detail::http_buffers,
+            [this](std::function<void()> work) {
+                if (!slots_.try_acquire()) {
+                    return false;
+                }
+                try {
+                    asio::post(worker_, [this, work = std::move(work)] {
+                        const Slot slot{slots_};
+                        work();
+                    });
+                } catch (const std::exception&) {
+                    slots_.release();
+                    return false;
+                }
+                return true;
+            });
+    }
+
+    int grpc_port() const { return native_grpc_ ? native_grpc_->port() : 0; }
+
+    Task<> grpc_web(Request& request, Response& response, ChatMethod method);
+#endif
 
     Task<> ready(Request& request, Response& response) {
         const RequestGuard active(requests_);
@@ -316,6 +350,16 @@ class Routes {
     Task<> websocket(Request& request, Response& response);
     Task<> rtc_ice_servers(Request& request, Response& response);
     void expire_calls() { hub_.expire_calls(); }
+    void expire_media_uploads() {
+        asio::post(worker_, [this] {
+            constexpr Sequence lifetime = 24 * 60 * 60;
+            const auto cutoff = std::max<Sequence>(0, current_time() - lifetime);
+            const auto cleaned = store_.cleanup_stale_media_uploads(cutoff);
+            if (!cleaned && !failure_info(cleaned.error().code).retryable) {
+                std::cerr << "lim-server: cannot clean up expired media uploads\n";
+            }
+        });
+    }
     Task<> mls(Request& request, Response& response, MlsRoute route);
 
     Task<> binary_send(Request& request, Response& response);
@@ -323,6 +367,7 @@ class Routes {
     Task<> wait(Request& request, Response& response);
     Task<> media_upload(Request& request, Response& response);
     Task<> media_init(Request& request, Response& response);
+    Task<> media_progress(Request& request, Response& response);
     Task<> media_chunk(Request& request, Response& response);
     Task<> media_complete(Request& request, Response& response);
     Task<> media_download(Request& request, Response& response);
@@ -532,7 +577,63 @@ class Routes {
     asio::thread_pool auth_worker_{2};
     std::counting_semaphore<2> github_slots_{2};
     std::unique_ptr<asio::thread_pool> github_worker_;
+#ifdef LIM_GRPC_RPC
+    std::unique_ptr<NativeGrpc> native_grpc_;
+#endif
 };
+
+#ifdef LIM_GRPC_RPC
+Task<> Routes::grpc_web(Request& request, Response& response, ChatMethod method) {
+    const RequestGuard active(requests_);
+    const RequestBody request_body(request);
+    if (request_body.rejected()) {
+        co_await reject_body_budget(request, response, config_);
+        co_return;
+    }
+    if (request.get_method() != "POST") {
+        response.add_header("Allow", "POST");
+        respond(response, Status::method_not_allowed);
+        co_return;
+    }
+    const auto counts = count_headers(request);
+    if (counts.transfer_encoding || counts.length != 1 || counts.authorization > 1) {
+        co_await reject_framing(request, response);
+        co_return;
+    }
+    const auto mime = request.get_header_value("Content-Type");
+    if (!media_type_is(mime, "application/grpc-web+proto") &&
+        !media_type_is(mime, "application/grpc-web")) {
+        respond(response, Status::unsupported_media_type);
+        co_return;
+    }
+    GrpcWebReply reply;
+    ByteBudget::Lease buffer(server_detail::http_buffers);
+    const auto reserve = method == ChatMethod::Send ? kMessageBytes + 1024 : kBinaryPageBuffer;
+    if (!active || !slots_.try_acquire()) {
+        reply = grpc_web_error(Error::Overloaded);
+    } else {
+        const Slot slot{slots_};
+        const auto token = bearer_token(request.get_header_value("Authorization"));
+        const auto body = request.get_body();
+        const auto accepts = request.get_header_value("grpc-accept-encoding");
+        const auto gzip = accepts == "gzip" || accepts == "identity,gzip" || accepts == "gzip,identity";
+        auto outcome = co_await coro_io::post([this, method, token, body, gzip, &buffer, reserve] {
+            if (!buffer.try_reserve(reserve)) {
+                return grpc_web_error(Error::Overloaded);
+            }
+            auto result = grpc_web_call(store_, config_, hub_, rate_, method, token, body, gzip);
+            buffer.release(reserve - std::min(reserve, result.body.capacity()));
+            return result;
+        }, worker_.get_executor());
+        reply = std::move(outcome.value());
+    }
+    if (reply.gzip) {
+        response.add_header("grpc-encoding", "gzip");
+    }
+    respond(response, Status::ok, std::move(reply.body), "application/grpc-web+proto");
+    co_await write_reply(request, response);
+}
+#endif
 
 Task<> Routes::websocket(Request& request, Response& response) {
     const RequestGuard active(requests_);
@@ -622,6 +723,11 @@ Task<> Routes::mls(Request& request, Response& response, MlsRoute route) {
         respond(response, Status::unsupported_media_type);
         co_return;
     }
+#ifdef LIM_GRPC_RPC
+    if (route == MlsRoute::Catalog && native_grpc_) {
+        response.add_header("LIM-RPC-Transport", "grpc-web");
+    }
+#endif
     const auto body = request.get_body();
     ByteBudget::Lease lease(server_detail::http_buffers);
     if (!lease.try_reserve(body.size() * 2)) {
@@ -891,6 +997,37 @@ Task<> Routes::media_init(Request& request, Response& response) {
                          });
 }
 
+Task<> Routes::media_progress(Request& request, Response& response) {
+    const RequestGuard active(requests_);
+    if (!active) {
+        respond_wire(response, config_, overloaded());
+        co_return;
+    }
+    if (request.get_method() != "GET") {
+        response.add_header("Allow", "GET");
+        respond(response, Status::method_not_allowed);
+        co_return;
+    }
+    const auto counts = count_headers(request);
+    if (counts.transfer_encoding || counts.length > 1) {
+        co_await reject_framing(request, response);
+        co_return;
+    }
+    const auto conversation = parse_id(path_param(request, "id"));
+    const auto media_id = parse_id(path_param(request, "media_id"));
+    const auto generation = parse_id(request.get_header_value("LIM-Generation"));
+    if (!conversation || *conversation == Id{} || !media_id || *media_id == Id{} || !generation ||
+        counts.authorization > 1 || counts.generation != 1) {
+        respond_wire(response, config_, wire_error({Error::InvalidArgument, std::nullopt}));
+        co_return;
+    }
+    const auto token = bearer_token(request.get_header_value("Authorization"));
+    co_await serve_wire(request, response, [this, token, generation = *generation,
+                                           conversation = *conversation, media_id = *media_id] {
+        return media_upload_progress(store_, config_, token, generation, conversation, media_id);
+    });
+}
+
 Task<> Routes::media_chunk(Request& request, Response& response) {
     const RequestBody incoming(request);
     if (incoming.rejected()) {
@@ -1080,6 +1217,18 @@ int serve(const Config& config, Store& store) {
     });
     route("/health/ready", &Routes::ready);
     route("/rpc", &Routes::rpc);
+#ifdef LIM_GRPC_RPC
+    if (config.grpc_port) {
+        const auto grpc_route = [&](std::string path, ChatMethod method) {
+            route_any(app, std::move(path), [&routes, method](Request& request, Response& response) {
+                return routes.grpc_web(request, response, method);
+            });
+        };
+        grpc_route("/lim.rpc.v1.Chat/SendMessage", ChatMethod::Send);
+        grpc_route("/lim.rpc.v1.Chat/ReadEvents", ChatMethod::Read);
+        grpc_route("/lim.rpc.v1.Chat/ListConversations", ChatMethod::List);
+    }
+#endif
     route("/v1/rtc/ice-servers", &Routes::rtc_ice_servers);
     route("/v1/conversations/:id/messages", &Routes::binary_send);
     route("/v1/conversations/:id/events", &Routes::binary_read);
@@ -1087,6 +1236,7 @@ int serve(const Config& config, Store& store) {
     route("/v1/conversations/:id/media", &Routes::media_upload);
     route("/v1/conversations/:id/media/:media_id", &Routes::media_download);
     route("/v1/conversations/:id/media-uploads", &Routes::media_init);
+    route("/v1/conversations/:id/media-uploads/:media_id", &Routes::media_progress);
     route("/v1/conversations/:id/media-uploads/:media_id/chunks/:index", &Routes::media_chunk);
     route("/v1/conversations/:id/media-uploads/:media_id/complete", &Routes::media_complete);
 
@@ -1103,12 +1253,30 @@ int serve(const Config& config, Store& store) {
     };
     call_expiry.expires_after(1s);
     call_expiry.async_wait(expire);
+    asio::steady_timer media_expiry(signals);
+    const std::function<void(std::error_code)> sweep_media = [&](std::error_code error) {
+        if (!error) {
+            routes.expire_media_uploads();
+            media_expiry.expires_after(1h);
+            media_expiry.async_wait(sweep_media);
+        }
+    };
+    media_expiry.expires_after(1h);
+    media_expiry.async_wait(sweep_media);
     auto running = app.async_start();
     if (running.hasResult() && running.value()) {
         std::cerr << "lim-server: cannot bind the loopback listener\n";
         return 1;
     }
+#ifdef LIM_GRPC_RPC
+    routes.start_grpc();
+#endif
     std::cout << "listening 127.0.0.1:" << app.port() << std::endl;
+#ifdef LIM_GRPC_RPC
+    if (const auto port = routes.grpc_port(); port != 0) {
+        std::cout << "gRPC listening 127.0.0.1:" << port << std::endl;
+    }
+#endif
     signals.run();
     // Let application timers and database coroutines release their request state
     // while the HTTP I/O executor can still resume them.

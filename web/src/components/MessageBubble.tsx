@@ -1,6 +1,6 @@
 import {
-  Bell, Check, CheckCheck, Clock3, Copy, CornerUpLeft, Download, FileText, Film,
-  MapPin, Maximize2, MoreHorizontal, Phone, Pin, RotateCcw, SmilePlus,
+  Bell, Check, CheckCheck, Clock3, Copy, CornerUpLeft, Download, FileText,
+  MapPin, Maximize2, MoreHorizontal, Phone, Pin, Play, RotateCcw, SmilePlus,
   Trash2, TriangleAlert,
 } from 'lucide-react'
 import { memo, useState } from 'react'
@@ -11,7 +11,7 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import { useChat } from '../chat/chat-context'
-import { useMediaDownload, useMediaUrl } from '../chat/media'
+import { useMediaDownload, useMediaPreview } from '../chat/media'
 import { avatarInitials, roomColor } from '../chat/naming'
 import {
   CALL_OUTCOME_LABEL, formatBytes, formatClock, formatDuration, QUICK_REACTIONS, summarizeProjected,
@@ -86,22 +86,13 @@ function RichText({ text, highlight }: { text: string; highlight?: string }) {
 }
 
 function ImageCell({ roomId, image, onOpen }: { roomId: string; image: MediaRef; onOpen: () => void }) {
-  const { url, loading, error } = useMediaUrl(roomId, image.mediaId, { encryption: image.encryption, mimeType: image.mime })
-  if (error) {
-    return (
-      <div className="grid aspect-[16/10] place-items-center bg-muted text-xs font-bold text-muted-foreground">
-        图片加载失败
-      </div>
-    )
-  }
-  if (!url) {
-    return (
-      <div className="grid aspect-[16/10] animate-pulse place-items-center bg-muted text-xs font-bold text-muted-foreground">
-        {loading ? '正在加载照片…' : '照片'}
-      </div>
-    )
-  }
-  return <img src={url} alt={image.name || '照片'} loading="lazy" onClick={onOpen} />
+  const { ref, url, loading, error } = useMediaPreview(roomId, image)
+  return (
+    <button ref={ref} type="button" onClick={onOpen} aria-label={`查看原图：${image.name || '照片'}`}>
+      {url ? <img src={url} alt="" />
+        : <span>{error ? '预览加载失败' : loading ? '正在加载照片…' : '查看原图'}</span>}
+    </button>
+  )
 }
 
 function VideoCard({ roomId, video, onExpand, onDownload }: {
@@ -110,18 +101,14 @@ function VideoCard({ roomId, video, onExpand, onDownload }: {
   onExpand: () => void
   onDownload: () => void
 }) {
-  const { url, loading, error } = useMediaUrl(roomId, video.mediaId, { encryption: video.encryption, mimeType: video.mime })
+  const { ref, url } = useMediaPreview(roomId, video)
   return (
     <div className={styles.videoBox}>
-      {url ? (
-        <video src={url} controls playsInline preload="metadata" className="max-h-[320px] w-full rounded-[12px] bg-black" />
-      ) : (
-        <div className="grid h-44 w-[300px] place-items-center rounded-[12px] bg-black/75 text-xs font-bold text-white/80">
-          <span className="inline-flex items-center gap-1.5">
-            <Film size={16} /> {error ? '视频加载失败' : loading ? '正在加载视频…' : video.name}
-          </span>
-        </div>
-      )}
+      <button ref={ref} type="button" onClick={onExpand} aria-label={`播放视频：${video.name || '视频'}`}
+        className="relative grid aspect-video w-full place-items-center overflow-hidden rounded-[12px] bg-black/75 text-white">
+        {url && <img src={url} alt="" className="absolute inset-0 size-full object-cover" />}
+        <span className="relative grid size-11 place-items-center rounded-full bg-black/60"><Play size={21} /></span>
+      </button>
       <div className="mt-1.5 flex items-center justify-between gap-2 px-1 text-[11px] font-semibold opacity-80">
         <span className="truncate">{video.name || '视频'} · {formatBytes(video.size)}</span>
         <span className="flex shrink-0 items-center gap-1">
@@ -238,12 +225,9 @@ export const MessageBubble = memo(function MessageBubble({
                 roomId={roomId}
                 image={img}
                 onOpen={() => setLightbox({
+                  ...img,
                   roomId,
-                  mediaId: img.mediaId,
                   kind: 'image',
-                  name: img.name,
-                  mime: img.mime,
-                  encryption: img.encryption,
                 })}
               />
             ))}
@@ -264,15 +248,12 @@ export const MessageBubble = memo(function MessageBubble({
             roomId={roomId}
             video={video}
             onExpand={() => setLightbox({
+              ...video,
               roomId,
-              mediaId: video.mediaId,
               kind: 'video',
-              name: video.name,
-              mime: video.mime,
-              encryption: video.encryption,
             })}
             onDownload={() => void download(video.mediaId, video.name, {
-              encryption: video.encryption, mimeType: video.mime,
+              encryption: video.encryption, mimeType: video.mime, video,
             })}
           />
           {failed === video.mediaId && <p role="alert" className="px-1 text-xs">视频下载失败，请重试。</p>}

@@ -1,6 +1,6 @@
 set_xmakever("3.1.2")
 set_project("lim")
-set_version("0.1.0")
+set_version("0.0.2")
 set_defaultmode("debug")
 add_rules("mode.debug", "mode.release")
 
@@ -44,6 +44,40 @@ if os.projectdir() == os.scriptdir() then
     add_requires("asio 1.36.0", {system = false})
     add_requires("yyjson 0.12.0", {system = false, configs = {cmake = false, shared = false}})
 
+    option("grpc_rpc")
+        set_default(true)
+        set_showmenu(true)
+        set_description("Enable the native gRPC and gRPC-Web business RPC listeners")
+    option_end()
+
+    if has_config("grpc_rpc") then
+        add_requires("pkgconfig::grpc++ >=1.51", "pkgconfig::protobuf >=3.21",
+            "pkgconfig::zlib >=1.2.11", {system = true})
+        target("lim_rpc_types")
+            set_kind("static")
+            set_default(false)
+            set_languages("cxx23")
+            add_packages("pkgconfig::grpc++", "pkgconfig::protobuf", {public = true})
+            add_rules("protobuf.cpp")
+            add_files("apps/server/grpc/lim_rpc.proto", {proto_grpc_cpp_plugin = true, proto_public = true})
+            on_config(function (target)
+                local source = "apps/server/grpc/lim_rpc.proto"
+                local dir = path.join(target:autogendir(), "rules", "protobuf", path.directory(source))
+                local header = path.join(dir, "lim_rpc.grpc.pb.h")
+                if os.isfile(header) and os.mtime(header) >= os.mtime(source) then
+                    return
+                end
+                -- The module scanner can run before protobuf.cpp's prepare job on a clean build.
+                import("lib.detect.find_tool")
+                local protoc = assert(find_tool("protoc"), "protoc not found").program
+                local plugin = assert(find_tool("grpc_cpp_plugin", {norun = true}), "grpc_cpp_plugin not found").program
+                os.mkdir(dir)
+                os.vrunv(protoc, {"-I" .. path.directory(source), "--cpp_out=" .. dir,
+                    "--grpc_out=" .. dir, "--plugin=protoc-gen-grpc=" .. plugin, source})
+            end)
+        target_end()
+    end
+
     target("lim-server")
         set_kind("binary")
         set_languages("cxx23")
@@ -54,6 +88,13 @@ if os.projectdir() == os.scriptdir() then
         add_sysincludedirs("third_party/http")
         add_defines("ASIO_STANDALONE")
         add_files("apps/server/*.cppm")
+        if has_config("grpc_rpc") then
+            add_deps("lim_rpc_types")
+            add_packages("pkgconfig::zlib")
+            add_defines("LIM_GRPC_RPC")
+            add_files("apps/server/grpc/*.cppm")
+            add_files("apps/server/grpc/*.cpp")
+        end
         before_build(function (target)
             -- xmake 3.1 tracks module imports but omits these textual transport headers.
             if import("core.base.option").get("dry-run") then

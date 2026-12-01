@@ -96,7 +96,95 @@ async function verifyVoiceDecoder(page) {
   assert.match(await page.evaluate(() => window.testVoiceMime), /^audio\/(ogg|webm)/i)
 }
 
-async function verifyEnrollment(browser, primary, issues, signInNewDevice = (page) => login(page, 'reader@example.test')) {
+async function verifyVisualMedia(page, inCurrentRoom = false) {
+  if (!inCurrentRoom) {
+    await page.getByRole('link', { name: /我的笔记/ }).click()
+    await page.getByRole('heading', { name: '我的笔记', exact: true }).waitFor()
+  }
+  const fixture = await page.evaluate(async () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 640
+    canvas.height = 360
+    const drawing = canvas.getContext('2d')
+    const buffer = drawing.createImageData(canvas.width, canvas.height)
+    const draw = () => {
+      crypto.getRandomValues(buffer.data.subarray(0, 65_536))
+      for (let offset = 65_536; offset < buffer.data.length; offset += 65_536) {
+        buffer.data.set(buffer.data.subarray(0, Math.min(65_536, buffer.data.length - offset)), offset)
+      }
+      for (let offset = 3; offset < buffer.data.length; offset += 4) buffer.data[offset] = 255
+      drawing.putImageData(buffer, 0, 0)
+    }
+    draw()
+    const png = canvas.toDataURL('image/png').split(',')[1]
+    const stream = canvas.captureStream(12)
+    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8', videoBitsPerSecond: 4_000_000 })
+    const chunks = []
+    recorder.ondataavailable = ({ data }) => chunks.push(data)
+    const done = new Promise((resolve) => { recorder.onstop = resolve })
+    const timer = setInterval(draw, 80)
+    recorder.start()
+    await new Promise((resolve) => setTimeout(resolve, 1800))
+    recorder.stop()
+    await done
+    clearInterval(timer)
+    stream.getTracks().forEach((track) => track.stop())
+    const blob = new Blob(chunks, { type: 'video/webm' })
+    const webm = await new Promise((resolve, reject) => {
+      const file = new FileReader()
+      file.onload = () => resolve(file.result.split(',')[1])
+      file.onerror = reject
+      file.readAsDataURL(blob)
+    })
+    return { png, webm }
+  })
+  const downloads = []
+  const track = (request) => {
+    const path = new URL(request.url()).pathname
+    if (request.method() === 'GET' && /\/media\/[\w-]+$/.test(path)) {
+      downloads.push({ path, range: request.headers().range })
+    }
+  }
+  page.on('request', track)
+  try {
+    await page.locator('input[accept="image/*"]').setInputFiles({ name: 'media-test.png', mimeType: 'image/png',
+      buffer: Buffer.from(fixture.png, 'base64') })
+    await button(page, '发送').click()
+    const image = button(page, '查看原图：media-test.png')
+    await image.locator('img').waitFor()
+    assert.equal(downloads.length, 1)
+    assert.ok(Number(downloads[0].range.split('-')[1]) < 66 * 1024)
+    await image.click()
+    await page.getByAltText('media-test.png', { exact: true }).waitFor()
+    assert.equal(new Set(downloads.map(({ path }) => path)).size, 2)
+    await button(page, '关闭预览').click()
+
+    downloads.length = 0
+    await page.locator('input[accept="video/*"]').setInputFiles({ name: 'media-test.webm', mimeType: 'video/webm',
+      buffer: Buffer.from(fixture.webm, 'base64') })
+    await button(page, '发送').click()
+    const card = button(page, '播放视频：media-test.webm')
+    await card.locator('img').waitFor()
+    assert.equal(downloads.length, 1)
+    await button(page, '会话信息').click()
+    await page.getByRole('heading', { name: '会话信息' }).waitFor()
+    assert.equal(await page.locator('video[src]').count(), 0)
+    assert.equal(downloads.length, 1)
+    await card.click()
+    const player = page.locator('video[src^="/__lim_video/"]')
+    await player.waitFor()
+    await page.waitForFunction(() => document.querySelector('video[src^="/__lim_video/"]')?.currentTime > 0)
+    assert.equal(new Set(downloads.map(({ path }) => path)).size, 2)
+    assert.ok(downloads.slice(1).every(({ range }) => /^bytes=\d+-\d+$/.test(range)))
+    await button(page, '关闭预览').click()
+    assert.equal(await player.count(), 0)
+    await button(page, '会话信息').click()
+  } finally {
+    page.off('request', track)
+  }
+}
+
+async function verifyEnrollment(browser, primary, issues, signInNewDevice = (page) => login(page, 'reader@example.test'), testMedia = false) {
   await button(primary, '私聊').click()
   await pick(primary, 'bob')
   await button(dialog(primary), '开始私聊').click()
@@ -142,14 +230,62 @@ async function verifyEnrollment(browser, primary, issues, signInNewDevice = (pag
   await device.getByText('本机已获授权', { exact: true }).waitFor()
   await device.getByRole('status').getByText(/授权已导入/).waitFor()
   await button(primary, '同步会话授权').click()
-  await primary.getByText(/已发出加入邀请/).waitFor()
+  try {
+    await primary.getByText(/已发出加入邀请/).waitFor()
+  } catch (error) {
+    const status = await dialog(primary).getByText(/服务繁忙|无法|已在会话内|密钥|设备导入/).allTextContents()
+    throw new Error(status.join('\n'), { cause: error })
+  }
   await button(dialog(primary), '关闭').click()
   await device.goto(url)
   const message = '设备授权后的加密消息'
   await primary.getByLabel('消息正文').fill(message)
   await button(primary, '发送').click()
   await device.locator('[data-read-seq]').getByText(message, { exact: true }).waitFor()
+  if (testMedia) await verifyVisualMedia(primary, true)
   await device.close()
+}
+
+async function verifyPeerCall(browser, issues) {
+  const one = await browser.newPage()
+  const two = await browser.newPage()
+  for (const page of [one, two]) {
+    observePage(page, issues)
+    await page.addInitScript(() => {
+      window.testCallSockets = []
+      window.testCallResumed = 0
+      const NativeSocket = window.WebSocket
+      window.WebSocket = class extends NativeSocket {
+        constructor(...args) {
+          super(...args)
+          if (new URL(args[0]).pathname !== '/v1/ws') return
+          window.testCallSockets.push(this)
+          this.addEventListener('message', ({ data }) => {
+            const received = JSON.parse(data)
+            if (received.type === 'call.resumed' && received.peer_online) window.testCallResumed += 1
+          })
+        }
+      }
+    })
+  }
+  try {
+    await Promise.all([login(one, 'alice'), login(two, 'bob')])
+    await one.getByRole('link', { name: /鲍勃/ }).click()
+    const dial = button(one, '语音通话')
+    await dial.waitFor()
+    await dial.click()
+    await button(two, '接听').click()
+    for (const page of [one, two]) await page.getByText('通话中', { exact: true }).waitFor()
+    for (const page of [one, two]) {
+      await page.waitForFunction(() => performance.getEntriesByName('lim.call.answer-to-audio').length === 1)
+    }
+    await two.evaluate(() => window.testCallSockets.find((socket) => socket.readyState === WebSocket.OPEN)?.close())
+    for (const page of [one, two]) await page.waitForFunction(() => window.testCallResumed > 0)
+    await button(two, '挂断').click()
+    await one.getByText('已通话', { exact: true }).first().waitFor()
+  } finally {
+    await Promise.all([one.close(), two.close()])
+  }
 }
 
 async function virtualAuthenticator(page) {
@@ -270,7 +406,14 @@ try {
   const desktop = await browser.newPage({ viewport: { width: 1280, height: 800 } })
   const mobile = await browser.newPage({ viewport: { width: 390, height: 844 } })
   const issues = []
+  const grpcRoutes = new Set()
   for (const page of [desktop, mobile]) observePage(page, issues)
+  for (const page of [desktop, mobile]) page.on('response', (response) => {
+    const path = new URL(response.url()).pathname
+    if (path.startsWith('/lim.rpc.v1.Chat/') && response.headers()['content-type'] === 'application/grpc-web+proto') {
+      grpcRoutes.add(path.split('/').at(-1))
+    }
+  })
   await desktop.route('**/rpc', (route) => {
     const request = route.request().postDataJSON()
     return request.method === 'auth.providers'
@@ -365,8 +508,9 @@ try {
   await until('重连应向账号同步阅读位置', async () => await readPosition() === 115)
   console.log('离线阅读进度已同步到另一台设备。')
 
+  await verifyVisualMedia(desktop)
   await verifyVoiceDecoder(desktop)
-  await verifyEnrollment(browser, desktop, issues)
+  await verifyEnrollment(browser, desktop, issues, undefined, true)
   await accountMenu(desktop, '账号与设备')
   await button(desktop, '登录方式').click()
   await button(desktop, '绑定 GitHub').click()
@@ -393,8 +537,12 @@ try {
   await desktop.getByRole('link', { name: /我的笔记/ }).waitFor()
   assert.notEqual((await auth(desktop)).account, owner.account)
   await verifyPasskey(browser, issues)
+  await verifyPeerCall(browser, issues)
   assert.deepEqual(issues, [])
-  console.log('设备解锁、登录卡片尺寸、管理员令牌粘贴、邮箱与 GitHub、移动端好友申请和建群、离线阅读、语音解码和 MLS 新设备扫码授权均通过。')
+  if (process.env.LIM_DEMO_GRPC === '1') {
+    assert.deepEqual([...grpcRoutes].sort(), ['ListConversations', 'ReadEvents', 'SendMessage'])
+  }
+  console.log('账号登录与设备授权、离线阅读、语音播放、缩略图、原图和视频按点击流播均通过。')
 } finally {
   await browser.close()
 }

@@ -1,11 +1,10 @@
 import { createContext, useContext } from 'react'
 import type { Account, AccountPrefs, ContactEntry, ContactPatch, ContactRequest, Conversation, Identity, LimClient } from './protocol'
 import type { PendingMessage, RoomPreviews, SavedMessage, TrustedContact } from './storage'
-import type { MediaEncryption } from './encrypted-media'
 import type { MlsClient } from './mls'
 import type { CallController } from './call'
 import type { SyncStatus } from './sync'
-import type { ProjectedMessage, ProjectedTimeline, RichPayload } from './rich-message'
+import type { MediaRef, ProjectedMessage, ProjectedTimeline, RichPayload } from './rich-message'
 
 export type Item = SavedMessage | PendingMessage
 export type Workspace = 'none' | 'new' | 'group' | 'add-friend' | 'history' | 'devices' | 'enroll'
@@ -14,13 +13,9 @@ export type ContactSelection =
   | { kind: 'requests' | 'groups' | 'blocks' }
   | { kind: 'contact' | 'request'; account: Account }
 
-export interface LightboxMedia {
+export interface LightboxMedia extends MediaRef {
   roomId: string
-  mediaId: string
   kind: 'image' | 'video'
-  name: string
-  mime: string
-  encryption?: MediaEncryption
 }
 
 export interface Chat {

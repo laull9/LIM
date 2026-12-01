@@ -11,20 +11,29 @@ export const MAX_CALL_FRAME_BYTES = 32 * 1024
 const callFrames = z.discriminatedUnion('type', [
   z.object({ ...callBase, type: z.literal('call.invite'), media: z.literal('audio'),
     sdp: z.string().min(1), from_account: uuid.optional(), from_device: uuid.optional(),
+    resume_token: uuid.optional(),
     mls_epoch: z.string().regex(/^(0|[1-9][0-9]{0,18})$/).optional() }),
   z.object({ ...target, type: z.literal('call.ringing'), device_id: uuid }),
-  z.object({ ...target, type: z.literal('call.accept'), sdp: z.string().min(1), device_id: uuid }),
+  z.object({ ...target, type: z.literal('call.accept'), sdp: z.string().min(1), device_id: uuid,
+    resume_token: uuid.optional() }),
   z.object({ ...callBase, type: z.literal('call.answered_elsewhere'), accepted_by_device: uuid }),
-  z.object({ ...target, type: z.literal('call.reject'), reason: z.enum(['declined', 'busy']) }),
+  z.object({ ...target, type: z.literal('call.reject'), reason: z.enum(['declined', 'busy']),
+    // Servers explain pre-ring rejections; unknown values from newer servers stay generic.
+    detail: z.string().max(32).optional() }),
   z.object({ ...target, type: z.literal('call.ice'), candidate: z.object({
     candidate: z.string().min(1), sdpMid: z.string().nullable().optional(),
     sdpMLineIndex: z.number().int().min(0).max(65_535).nullable().optional(),
     usernameFragment: z.string().nullable().optional(),
   }).refine((value) => value.sdpMid != null || value.sdpMLineIndex != null) }),
+  z.object({ ...target, type: z.literal('call.restart_request') }),
+  z.object({ ...target, type: z.literal('call.restart_offer'), restart_id: uuid, sdp: z.string().min(1) }),
+  z.object({ ...target, type: z.literal('call.restart_answer'), restart_id: uuid, sdp: z.string().min(1) }),
+  z.object({ ...callBase, type: z.literal('call.resume'), resume_token: uuid }),
+  z.object({ ...callBase, type: z.literal('call.resumed'), peer_online: z.boolean() }),
   z.object({ ...target, type: z.literal('call.hangup'), reason: z.enum(['normal', 'cancel', 'timeout', 'failed']) }),
 ])
 export type CallSignal = z.infer<typeof callFrames>
-export type OutgoingCallSignal = Exclude<CallSignal, { type: 'call.answered_elsewhere' }>
+export type OutgoingCallSignal = Exclude<CallSignal, { type: 'call.answered_elsewhere' | 'call.resumed' }>
 const callEncoder = new TextEncoder()
 
 const frames = z.discriminatedUnion('type', [

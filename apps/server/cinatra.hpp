@@ -77,6 +77,9 @@ class HttpParser : public cinatra::http_parser {
     bool tracked_body() const {
         const auto path = url();
         return mls_body() ||
+#ifdef LIM_GRPC_RPC
+               path.starts_with("/lim.rpc.v1.Chat/") ||
+#endif
                (path.starts_with("/v1/conversations/") &&
                 (path.ends_with("/media") || path.find("/media-uploads") != path.npos));
     }

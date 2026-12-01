@@ -40,7 +40,7 @@ struct CallKey {
     Id conversation;
 };
 
-enum class CallAction { Ringing, Accept, Reject, Ice, Hangup };
+enum class CallAction { Ringing, Accept, Reject, Ice, RestartRequest, RestartOffer, RestartAnswer, Hangup };
 
 inline constexpr std::size_t kCallFrameBytes = 32 * 1024;
 
@@ -119,22 +119,36 @@ class NotificationHub {
             erase_index(logins_, *observer.login, watch);
         }
         observers_.erase(watch);
-        std::erase_if(calls_, [&](const auto& entry) {
-            const auto& call = entry.second;
+        const auto reconnect_until = Clock::now() + std::chrono::seconds(12);
+        for (auto it = calls_.begin(); it != calls_.end();) {
+            auto& call = it->second;
             if (call.caller_conn_id == watch) {
+                if (call.answered_conn_id && call.caller_resume) {
+                    call.caller_reconnect = reconnect_until;
+                    signal_callee(call, resume_frame(call.key, false));
+                    ++it;
+                    continue;
+                }
                 signal_callee(call, hangup_frame(call.key, "failed"));
-                return true;
-            }
-            if (call.answered_conn_id == watch ||
-                (!call.answered_conn_id && !has_online_callee(call))) {
+                it = calls_.erase(it);
+            } else if (call.answered_conn_id == watch ||
+                       (!call.answered_conn_id && !has_online_callee(call))) {
+                if (call.answered_conn_id && call.callee_resume) {
+                    call.callee_reconnect = reconnect_until;
+                    signal_watch(call.caller_conn_id, resume_frame(call.key, false));
+                    ++it;
+                    continue;
+                }
                 signal_watch(call.caller_conn_id, hangup_frame(call.key, "failed"));
-                return true;
+                it = calls_.erase(it);
+            } else {
+                ++it;
             }
-            return false;
-        });
+        }
     }
 
-    void invite(Watch watch, CallKey key, CallPeer peer, std::string_view frame) {
+    void invite(Watch watch, CallKey key, CallPeer peer, std::string_view frame,
+                std::optional<Id> resume_token) {
         const std::lock_guard lock(mutex_);
         expire_calls_locked();
         if (stopping_) {
@@ -151,9 +165,13 @@ class NotificationHub {
                   std::move(peer.allowed_devices),
                   {},
                   {},
-                  Clock::now() + std::chrono::seconds(45)};
+                  Clock::now() + std::chrono::seconds(45),
+                  resume_token};
         if (!has_online_callee(call)) {
-            signal_watch(watch, reason_frame(key, "call.reject", "declined"));
+            auto rejected = call_frame(key, "call.reject");
+            rejected.set("reason", "declined");
+            rejected.set("detail", "offline");
+            signal_watch(watch, rejected.dump());
             return;
         }
         const auto entry = calls_.emplace(key.id, std::move(call)).first;
@@ -169,7 +187,7 @@ class NotificationHub {
     }
 
     bool relay_call(Watch watch, CallKey key, CallAction action, std::optional<Id> target,
-                    const CallPeer& peer, std::string_view frame) {
+                    const CallPeer& peer, std::string_view frame, std::optional<Id> resume_token) {
         const std::lock_guard lock(mutex_);
         expire_calls_locked();
         auto* call = find_call(watch, key, action, target);
@@ -197,6 +215,7 @@ class NotificationHub {
         case CallAction::Accept: {
             call->answered_conn_id = watch;
             call->answered_device = sender.device;
+            call->callee_resume = resume_token;
             signal_watch(call->caller_conn_id, frame);
             auto answered = call_frame(key, "call.answered_elsewhere");
             answered.set("accepted_by_device", encode_id(sender.device));
@@ -209,6 +228,9 @@ class NotificationHub {
             calls_.erase(key.id);
             break;
         case CallAction::Ice:
+        case CallAction::RestartRequest:
+        case CallAction::RestartOffer:
+        case CallAction::RestartAnswer:
             if (caller) {
                 signal_callee(*call, frame);
             } else {
@@ -226,6 +248,41 @@ class NotificationHub {
             }
             calls_.erase(key.id);
             break;
+        }
+        return true;
+    }
+
+    std::optional<Session> call_resume_actor(Watch watch, CallKey key, Id token) {
+        const std::lock_guard lock(mutex_);
+        expire_calls_locked();
+        const auto resume = find_resume(watch, key, token);
+        return resume ? std::optional(resume->first->caller) : std::nullopt;
+    }
+
+    bool resume_call(Watch watch, CallKey key, Id token, const CallPeer& peer) {
+        const std::lock_guard lock(mutex_);
+        expire_calls_locked();
+        const auto resume = find_resume(watch, key, token);
+        if (!resume) {
+            return false;
+        }
+        auto [call, caller] = *resume;
+        if (call->callee != peer.account ||
+            !std::ranges::contains(peer.allowed_devices, *call->answered_device)) {
+            return false;
+        }
+        if (caller) {
+            call->caller_conn_id = watch;
+            call->caller_reconnect.reset();
+        } else {
+            call->answered_conn_id = watch;
+            call->callee_reconnect.reset();
+        }
+        const auto other = caller ? *call->answered_conn_id : call->caller_conn_id;
+        const bool peer_online = observers_.contains(other);
+        signal_watch(watch, resume_frame(key, peer_online));
+        if (peer_online) {
+            signal_watch(other, resume_frame(key, true));
         }
         return true;
     }
@@ -402,7 +459,17 @@ class NotificationHub {
         std::optional<Watch> answered_conn_id;
         std::optional<Id> answered_device;
         Clock::time_point deadline;
+        std::optional<Id> caller_resume = {};
+        std::optional<Id> callee_resume = {};
+        std::optional<Clock::time_point> caller_reconnect = {};
+        std::optional<Clock::time_point> callee_reconnect = {};
     };
+
+    static std::string resume_frame(CallKey key, bool peer_online) {
+        auto frame = call_frame(key, "call.resumed");
+        frame.set("peer_online", peer_online);
+        return frame.dump();
+    }
 
     static std::string reason_frame(CallKey key, std::string_view type, std::string_view reason) {
         auto frame = call_frame(key, type);
@@ -461,12 +528,36 @@ class NotificationHub {
         const auto now = Clock::now();
         std::erase_if(calls_, [&](const auto& entry) {
             const auto& call = entry.second;
+            if ((call.caller_reconnect && now >= *call.caller_reconnect) ||
+                (call.callee_reconnect && now >= *call.callee_reconnect)) {
+                terminate_call(call, "failed");
+                return true;
+            }
             if (!call.answered_conn_id && now >= call.deadline) {
                 terminate_call(call, "timeout");
                 return true;
             }
             return false;
         });
+    }
+
+    std::optional<std::pair<Call*, bool>> find_resume(Watch watch, CallKey key, Id token) {
+        const auto found = calls_.find(key.id);
+        if (stopping_ || found == calls_.end() || found->second.key.conversation != key.conversation ||
+            !found->second.answered_device || !found->second.answered_conn_id) {
+            return std::nullopt;
+        }
+        auto& call = found->second;
+        const auto& session = *observers_.at(watch).session;
+        if (session.account == call.caller.account && session.device == call.caller.device &&
+            call.caller_resume == token) {
+            return std::pair(&call, true);
+        }
+        if (session.account == call.callee && session.device == *call.answered_device &&
+            call.callee_resume == token) {
+            return std::pair(&call, false);
+        }
+        return std::nullopt;
     }
 
     Call* find_call(Watch watch, CallKey key, CallAction action, std::optional<Id> target = {}) {
@@ -476,6 +567,14 @@ class NotificationHub {
             return nullptr;
         }
         auto& call = found->second;
+        if (action == CallAction::RestartOffer) {
+            return call.answered_conn_id && call.caller_conn_id == watch &&
+                       (!target || call.answered_device == target) ? &call : nullptr;
+        }
+        if (action == CallAction::RestartRequest || action == CallAction::RestartAnswer) {
+            return call.answered_conn_id == watch && (!target || *target == call.caller.device)
+                       ? &call : nullptr;
+        }
         if (action == CallAction::Ice || action == CallAction::Hangup) {
             if (call.caller_conn_id == watch) {
                 return !target || call.answered_device == target ? &call : nullptr;

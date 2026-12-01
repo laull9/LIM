@@ -1,6 +1,7 @@
 services:
   lim:
-    image: ghcr.io/laull9/lim:${LIM_IMAGE_TAG:-main}
+    image: ghcr.io/laull9/lim:${LIM_IMAGE_TAG:-latest}
+    pull_policy: always
     restart: unless-stopped
     ports:
       - "127.0.0.1:${LIM_PORT:-8080}:8080"

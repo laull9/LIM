@@ -23,7 +23,8 @@ import {
 import type { MediaRef, ReplyRef } from '../chat/rich-message'
 import { roomKey } from '../chat/storage'
 import { ENCRYPTED_MEDIA_OVERHEAD } from '../chat/encrypted-media'
-import { uploadChatMedia } from '../chat/media'
+import { uploadChatMedia, uploadChatVideo } from '../chat/media'
+import { makeMediaPreview } from '../chat/media-preview'
 import { claimVoicePlayback, releaseVoicePlayback } from '../chat/voice-focus'
 import { voiceExtension } from '../chat/voice-format'
 import { useVoiceRecorder } from '../chat/voice-recorder'
@@ -102,6 +103,7 @@ export function Composer() {
   const [mentionOpen, setMentionOpen] = useState(false)
   const [attachment, setAttachment] = useState<DraftAttachment | null>(null)
   const staged = useRef<DraftAttachment | null>(null)
+  const uploadAbort = useRef<AbortController>(null)
   const [uploadProgress, setUploadProgress] = useState<number | null>(null)
   const [dragging, setDragging] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -161,6 +163,7 @@ export function Composer() {
   useEffect(() => () => {
     for (const url of previewUrls(staged.current)) URL.revokeObjectURL(url)
   }, [])
+  useEffect(() => () => uploadAbort.current?.abort(), [key])
 
   function replaceAttachment(next: DraftAttachment | null) {
     const retained = previewUrls(next)
@@ -230,21 +233,41 @@ export function Composer() {
       }
 
       if (!canAttach) return
-      const signal = new AbortController().signal
+      const controller = new AbortController()
+      uploadAbort.current = controller
+      const { signal } = controller
       const reply = currentReplyRef()
       const upload = (
         blob: Blob, name: string, mime: string, onProgress: (percent: number) => void = setUploadProgress,
       ) =>
         uploadChatMedia(client, identity.generation, active, blob, name, mime, signal, onProgress)
+      const uploadVisual = async (
+        file: File, name: string, mime: string, kind: 'image' | 'video',
+        onProgress: (percent: number) => void = setUploadProgress,
+      ): Promise<MediaRef> => {
+        const preview = await makeMediaPreview(file, kind, signal)
+        const small = preview && await upload(preview.blob, 'preview', preview.blob.type,
+          (percent) => onProgress(Math.round(percent * 0.05)))
+        const progress = (percent: number) => onProgress(small ? 5 + Math.round(percent * 0.95) : percent)
+        const original = kind === 'video'
+          ? await uploadChatVideo(client, identity.generation, active, file, name, mime, signal, progress)
+          : await upload(file, name, mime, progress)
+        if (!preview || !small) return original
+        const { mediaId, mime: previewMime, encryption, size } = small
+        return { ...original, preview: {
+          mediaId, mime: previewMime, encryption, size, width: preview.width, height: preview.height,
+        } }
+      }
       if (attachment.kind === 'images') {
         const uploaded: MediaRef[] = []
         for (let i = 0; i < attachment.files.length; i += 1) {
           const file = attachment.files[i].file
-          uploaded.push(await upload(
-            file, file.name || `photo-${i + 1}.png`, file.type || 'image/png',
+          uploaded.push(await uploadVisual(
+            file, file.name || `photo-${i + 1}.png`, file.type || 'image/png', 'image',
             (pct) => setUploadProgress(Math.round(((i + pct / 100) / attachment.files.length) * 100)),
           ))
         }
+        signal.throwIfAborted()
         await sendRich({
           v: 1,
           lim_msg: true,
@@ -255,7 +278,8 @@ export function Composer() {
         })
       } else if (attachment.kind === 'video') {
         const file = attachment.file
-        const video = await upload(file, file.name || 'video.mp4', file.type || 'video/mp4')
+        const video = await uploadVisual(file, file.name || 'video.mp4', file.type || 'video/mp4', 'video')
+        signal.throwIfAborted()
         await sendRich({
           v: 1,
           lim_msg: true,
@@ -267,6 +291,7 @@ export function Composer() {
       } else {
         const file = attachment.file
         const media = await upload(file, file.name || 'file', file.type || 'application/octet-stream')
+        signal.throwIfAborted()
         await sendRich({
           v: 1,
           lim_msg: true,
@@ -282,6 +307,7 @@ export function Composer() {
     } catch (error) {
       setIssue(explain(error))
     } finally {
+      uploadAbort.current = null
       setUploadProgress(null)
       setBusy(false)
     }

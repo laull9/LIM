@@ -48,6 +48,9 @@ struct MediaReply {
                                             std::string_view token, Id generation, Id conversation,
                                             Id media_id, Sequence chunk_index,
                                             std::string_view body);
+[[nodiscard]] WireReply media_upload_progress(Store& store, const Config& config,
+                                              std::string_view token, Id generation,
+                                              Id conversation, Id media_id);
 [[nodiscard]] MediaReply complete_media_upload(Store& store, const Config& config,
                                                std::string_view token, Id generation,
                                                Id conversation, Id media_id, std::string_view body);
@@ -283,6 +286,7 @@ MediaReply init_media_upload(Store& store, const Config& config, std::string_vie
     reply.set("media_id", encode_id(*media_id));
     reply.set("chunk_size", static_cast<Sequence>(kMediaChunkBytes));
     reply.set("max_bytes", static_cast<Sequence>(kMediaMaxBytes));
+    reply.set("resume", true);
     return MediaReply{200, reply.dump(), "application/json", {}, {}, false, false};
 }
 
@@ -301,6 +305,26 @@ MediaReply upload_media_chunk(Store& store, const Config& config, std::string_vi
     auto reply = Json::object();
     reply.set("ok", true);
     return MediaReply{200, reply.dump(), "application/json", {}, {}, false, false};
+}
+
+WireReply media_upload_progress(Store& store, const Config& config, std::string_view token,
+                               Id generation, Id conversation, Id media_id) {
+    const auto session = media_session(store, config, token, generation);
+    if (!session) {
+        return wire_error(session.error());
+    }
+    const auto progress = store.media_upload_progress(*session, conversation, media_id);
+    if (!progress) {
+        return wire_error(progress.error());
+    }
+    auto received = Json::array();
+    for (const auto index : progress->received) {
+        received.push_back(index);
+    }
+    auto reply = Json::object();
+    reply.set("received", received);
+    reply.set("complete", progress->complete);
+    return {200, reply.dump()};
 }
 
 MediaReply complete_media_upload(Store& store, const Config& config, std::string_view token,

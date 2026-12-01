@@ -1,24 +1,18 @@
 # 容器部署
 
-一个容器包含 LIM Web、`lim-server` 和 Caddy。浏览器访问同一个端口即可加载页面、调用 API 和连接 WebSocket。默认使用容器内的 SQLite，数据和配置放在 `/data`。
+一个容器包含 LIM Web、`lim-server` 和 Caddy。一个入口处理页面、gRPC-Web、其他 HTTP API 和 WebSocket。默认使用 SQLite，数据和配置保存在 `/data`。
 
 ## 直接运行
 
-GHCR 镜像发布后，下载仓库根目录的 [compose.yaml](../compose.yaml)，在文件所在目录启动。
+下载仓库根目录的 [compose.yaml](../compose.yaml)，在文件所在目录启动或升级。
 
 ```sh
 docker compose up -d
 ```
 
-打开 [localhost:8080](http://localhost:8080/)。也可以用 Docker 直接启动镜像。
+打开 [localhost:8080](http://localhost:8080/)。Compose 每次执行 `up` 时都会拉取 `:latest` 稳定镜像，镜像变更时替换容器并复用数据卷。已运行容器会在下一次执行部署命令时更新。[Docker Compose 拉取策略](https://docs.docker.com/reference/compose-file/services/#pull_policy)
 
-```sh
-docker run -d --name lim --restart unless-stopped \
-  -p 127.0.0.1:8080:8080 -v lim-data:/data \
-  ghcr.io/laull9/lim:main
-```
-
-发布工作流会为 `main` 推送更新后的 `:main` 镜像。版本标签 `vX.Y.Z` 会发布 `:vX.Y.Z` 和 `:X.Y.Z`，稳定版同时更新 `:latest`。镜像支持 Linux amd64 和 arm64。Compose 用 `LIM_IMAGE_TAG` 选择标签。GHCR 首次发布时包默认私有，仓库维护者将包设为 Public 后，用户即可匿名拉取。
+版本标签 `vX.Y.Z` 会发布 `:vX.Y.Z` 和 `:X.Y.Z`，稳定版同时更新 `:latest`。用 `LIM_IMAGE_TAG=main docker compose up -d` 体验主分支镜像，用 `LIM_IMAGE_TAG=v0.0.2 docker compose up -d` 固定版本。Release 附带的 Compose 文件默认固定到该 Release，设置 `LIM_IMAGE_TAG=latest` 可跟随稳定发布。GHCR 公共镜像支持 Linux amd64 和 arm64。
 
 ## 公网 HTTPS
 
@@ -43,7 +37,7 @@ chat.example.com {
 - 首次启动在 `/data` 生成 `lim.json`、`operator.token` 和 `lim.db`。操作员令牌仅写入权限为 `0600` 的文件。配置中的恢复代次和数据库须一同保留。
 - 已有数据卷以 `/data/lim.json` 为准。`LIM_PUBLIC_ORIGIN` 用于生成初始配置。后续修改域名时，更新配置中的 `passkey_origin` 并重启。启用 GitHub OAuth 时同步更新 `github.public_origin` 和 GitHub 回调地址。通行密钥与原域名绑定。
 - 容器以 UID/GID `10001:10001` 运行。使用 Docker 命名卷可以直接启动。绑定宿主目录时，为此 UID/GID 授予写入权限。同一个数据目录供一个 LIM 容器使用。
-- 升级前备份数据卷，再运行 `docker compose pull` 和 `docker compose up -d`。需要重新创建容器时继续挂载原数据卷。`docker compose down -v` 会删除 Compose 管理的命名卷。[备份与恢复](recovery.md)
+- 升级前备份数据卷，再在原 Compose 项目目录运行 `docker compose up -d`。该命令保留原数据卷。`docker compose down -v` 会删除 Compose 管理的命名卷。[备份与恢复](recovery.md)
 
 `GET /health/ready` 通过容器入口检查代理和后端数据库。部署后可用 `docker compose ps` 查看健康状态。已有 PostgreSQL 时，可在 `/data/lim.json` 选择 `postgresql` 后端，再为容器提供 `LIM_SERVER_PG`。[独立服务配置](rpc.md#启动)
 
@@ -54,4 +48,4 @@ docker build -t lim:local .
 python3 -B tests/integration/run_container.py lim:local
 ```
 
-将上面的 `docker run` 命令中的镜像改为 `lim:local` 即可使用本机构建。GitHub Actions 在 amd64 和 arm64 原生运行器上分别构建和测试，并在主分支或版本标签通过后发布多架构清单。[容器工作流](../.github/workflows/container.yml)
+要部署本地镜像，在 Compose 中将 `image` 改为 `lim:local`，运行 `docker compose up -d --pull never`。GitHub Actions 在 amd64 和 arm64 原生运行器上分别构建、测试并验证匿名部署。[容器工作流](../.github/workflows/container.yml)

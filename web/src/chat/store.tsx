@@ -182,6 +182,15 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
     },
   }), [client, identity.device, identity.generation, disconnect])
 
+  useEffect(() => {
+    const unsubscribe = call.subscribe(() => client.setCallActive(call.getSnapshot().phase === 'active'))
+    return () => {
+      unsubscribe()
+      client.setCallActive(false)
+      clearMediaObjectUrls()
+    }
+  }, [call, client])
+
   const status: SyncStatus = sync.room === room ? sync.value : LOADING
   const verified = sync.room === room && sync.value.state === 'online'
   const issue = message.room === room ? message.text : ''
@@ -270,6 +279,11 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
           })
           const list = previous.length === merged.length && merged.every((entry, i) => entry === previous[i])
             ? previous : merged
+          const retained = new Set(list.map((entry) => entry.conversation_id))
+          for (const entry of previous) {
+            if (!retained.has(entry.conversation_id)) clearMediaObjectUrls(entry.conversation_id)
+          }
+          setLightbox((current) => current && !retained.has(current.roomId) ? null : current)
           remoteLoaded.current = true
           roomsRef.current = list
           setRooms(list)
@@ -424,6 +438,7 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
         if (signal.aborted) return
         setSocketOnline(online)
         if (online) {
+          call.signalingRestored()
           refreshDirectory.current()
           reconcile()
         } else {
@@ -632,6 +647,23 @@ export function ChatProvider({ client, identity, disconnect, onLogout, children 
     () => projectTimeline(items, identity.account, identity.device, ownDisplayName, remarks),
     [items, identity.account, identity.device, ownDisplayName, remarks],
   )
+  useEffect(() => {
+    if (!roomId) return
+    const recalled = new Set<string>()
+    for (const message of projected.messages) {
+      if (!message.recalled) continue
+      const rich = message.rich
+      const media = rich?.kind === 'image' ? rich.images : rich?.kind === 'video' ? [rich.video] : []
+      for (const item of media) {
+        recalled.add(item.mediaId)
+        if (item.preview) recalled.add(item.preview.mediaId)
+      }
+    }
+    if (recalled.size) clearMediaObjectUrls(roomId, recalled)
+    if (lightbox?.roomId === roomId && recalled.has(lightbox.mediaId)) {
+      queueMicrotask(() => setLightbox((current) => current === lightbox ? null : current))
+    }
+  }, [lightbox, projected.messages, roomId])
   const visibleMessages = useMemo(() => searchMessages(projected.messages, chatSearch), [projected.messages, chatSearch])
 
   const toggleReaction = useCallback(async (targetSeq: string, emoji: string) => {

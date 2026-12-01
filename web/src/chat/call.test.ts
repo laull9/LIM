@@ -276,6 +276,34 @@ describe('CallController', () => {
     expect(caller.mic.track.stop).toHaveBeenCalledOnce()
   })
 
+  it('keeps an accepted call alive through a throttled ICE relay and explains a later ICE failure', async () => {
+    const caller = endpoint()
+    const callee = endpoint()
+    const frame = await invite(caller, callee)
+    await callee.controller.acceptCall()
+    await receiveAll(callee, caller)
+    const error = new LimError('rate_limited', true)
+    caller.controller.signalingError(frame.call_id, error)
+    expect(caller.controller.getSnapshot()).toMatchObject({ phase: 'connecting', issue: error.message })
+    caller.pc.changeState('failed')
+    expect(caller.controller.getSnapshot()).toMatchObject({
+      phase: 'ended', outcome: 'failed', issue: expect.stringContaining('STUN/TURN'),
+    })
+    expect(caller.frames.at(-1)).toMatchObject({ type: 'call.hangup', reason: 'failed' })
+  })
+
+  it('explains why the server refused to ring the callee', async () => {
+    for (const [detail, issue] of [['offline', '不在线'], ['restricted', '联系人'], ['future', '暂时无法接听']]) {
+      const caller = endpoint()
+      await caller.controller.startCall(room, crypto.randomUUID())
+      const { call_id, conversation_id } = caller.frames[0]
+      await caller.controller.receive({ v: 1, type: 'call.reject', reason: 'declined', detail, call_id, conversation_id })
+      expect(caller.controller.getSnapshot()).toMatchObject({
+        phase: 'ended', outcome: 'failed', issue: expect.stringContaining(issue),
+      })
+    }
+  })
+
   it('rejects a second invite as busy while leaving the current call intact', async () => {
     const first = endpoint()
     const recipient = endpoint()
@@ -386,8 +414,13 @@ describe('CallController', () => {
     caller.pc.changeState('connected')
     caller.controller.signalingLost()
     expect(caller.controller.getSnapshot().phase).toBe('active')
+    caller.controller.signalingRestored()
+    const resume = caller.frames.at(-1)
+    expect(resume).toMatchObject({ type: 'call.resume', resume_token: expect.any(String) })
+    await caller.controller.receive({ v: 1, type: 'call.resumed', call_id: resume!.call_id,
+      conversation_id: room.conversation_id, peer_online: true })
     caller.pc.changeState('disconnected')
-    await vi.advanceTimersByTimeAsync(7999)
+    await vi.advanceTimersByTimeAsync(1199)
     caller.pc.changeState('connected')
     await vi.advanceTimersByTimeAsync(1)
     expect(caller.controller.getSnapshot().phase).toBe('active')
@@ -395,5 +428,29 @@ describe('CallController', () => {
     await vi.advanceTimersByTimeAsync(8000)
     expect(caller.controller.getSnapshot()).toMatchObject({ phase: 'ended', outcome: 'failed' })
     expect(caller.pc.close).toHaveBeenCalledOnce()
+  })
+
+  it('renegotiates an established call with ICE restart and keeps its original start time', async () => {
+    const caller = endpoint()
+    const callee = endpoint()
+    await invite(caller, callee)
+    await callee.controller.acceptCall()
+    await receiveAll(callee, caller)
+    caller.pc.changeState('connected')
+    callee.pc.changeState('connected')
+    const before = caller.controller.getSnapshot()
+    const callerStart = caller.frames.length
+    const calleeStart = callee.frames.length
+    caller.pc.changeState('disconnected')
+    await vi.advanceTimersByTimeAsync(1200)
+    expect(caller.pc.createOffer).toHaveBeenLastCalledWith({ iceRestart: true })
+    expect(caller.frames[callerStart]).toMatchObject({ type: 'call.restart_offer', target_device: callee.device })
+    await receiveAll(caller, callee, callerStart)
+    expect(callee.frames[calleeStart]).toMatchObject({ type: 'call.restart_answer', target_device: caller.device })
+    await receiveAll(callee, caller, calleeStart)
+    caller.pc.changeState('connected')
+    await vi.advanceTimersByTimeAsync(8000)
+    expect(caller.controller.getSnapshot()).toEqual(before)
+    expect(caller.record).not.toHaveBeenCalled()
   })
 })

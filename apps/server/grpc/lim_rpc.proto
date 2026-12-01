@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+package lim.rpc.v1;
+
+service Chat {
+  rpc SendMessage(SendRequest) returns (SendReply);
+  rpc ReadEvents(ReadRequest) returns (ReadReply);
+  rpc ListConversations(ListRequest) returns (ListReply);
+}
+
+enum Content {
+  CONTENT_UNSPECIFIED = 0;
+  CONTENT_TEXT = 1;
+  CONTENT_JSON = 2;
+  CONTENT_BINARY = 3;
+  CONTENT_MLS = 4;
+}
+
+message SendRequest {
+  bytes generation = 1;
+  bytes conversation = 2;
+  bytes client_message_id = 3;
+  Content content = 4;
+  bytes payload = 5;
+  bytes group_instance = 6;
+  optional uint64 epoch = 7;
+}
+
+message SendReply {
+  bytes generation = 1;
+  bytes conversation = 2;
+  uint64 sequence = 3;
+  bool replayed = 4;
+}
+
+message ReadRequest {
+  bytes generation = 1;
+  bytes conversation = 2;
+  uint64 after = 3;
+  optional uint64 up_to = 4;
+}
+
+message Event {
+  uint64 sequence = 1;
+  bytes sender_device = 2;
+  bytes sender_account = 3;
+  bytes client_message_id = 4;
+  string username = 5;
+  string display_name = 6;
+  uint64 created_at = 7;
+  Content content = 8;
+  bytes payload = 9;
+  bytes group_instance = 10;
+  optional uint64 epoch = 11;
+  bool mls_commit = 12;
+}
+
+message ReadReply {
+  bytes generation = 1;
+  bytes conversation = 2;
+  uint64 up_to = 3;
+  repeated Event events = 4;
+}
+
+message ListRequest {
+  bytes generation = 1;
+  bytes after = 2;
+}
+
+message Account {
+  bytes id = 1;
+  string username = 2;
+  string display_name = 3;
+}
+
+message Conversation {
+  bytes id = 1;
+  uint64 after = 2;
+  uint64 last_sequence = 3;
+  uint64 read_sequence = 4;
+  string kind = 5;
+  string title = 6;
+  repeated Account members = 7;
+  bytes group_instance = 8;
+  optional uint64 epoch = 9;
+  bool rekey_required = 10;
+}
+
+message ListReply {
+  bytes generation = 1;
+  repeated Conversation conversations = 2;
+  bytes next_after = 3;
+}

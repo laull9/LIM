@@ -423,7 +423,7 @@
   width: 340px;
 }
 
-.imgGrid[data-n="3"] img:first-child {
+.imgGrid[data-n="3"] button:first-child {
   grid-column: span 2;
   aspect-ratio: 16 / 9;
 }
@@ -433,23 +433,34 @@
   width: 340px;
 }
 
-.imgGrid img {
+.imgGrid button {
+  display: grid;
+  place-items: center;
   width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
+  min-width: 0;
+  overflow: hidden;
   cursor: zoom-in;
   background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 0.75rem;
+  font-weight: 600;
   transition: filter 0.2s;
 }
 
-.imgGrid[data-n="1"] img {
+.imgGrid button img {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: cover;
+}
+
+.imgGrid[data-n="1"] button {
   aspect-ratio: 16 / 10;
 }
 
-.imgGrid[data-n="2"] img,
-.imgGrid[data-n="3"] img:not(:first-child),
-.imgGrid[data-n="4"] img {
+.imgGrid[data-n="2"] button,
+.imgGrid[data-n="3"] button:not(:first-child),
+.imgGrid[data-n="4"] button {
   aspect-ratio: 1;
 }
 
@@ -470,7 +481,7 @@
   }
 }
 
-.imgGrid img:hover {
+.imgGrid button:hover {
   filter: brightness(0.92);
 }
 

@@ -158,6 +158,15 @@ std::optional<CallAction> call_action(std::string_view type) {
     if (type == "call.ice") {
         return CallAction::Ice;
     }
+    if (type == "call.restart_request") {
+        return CallAction::RestartRequest;
+    }
+    if (type == "call.restart_offer") {
+        return CallAction::RestartOffer;
+    }
+    if (type == "call.restart_answer") {
+        return CallAction::RestartAnswer;
+    }
     if (type == "call.hangup") {
         return CallAction::Hangup;
     }
@@ -233,6 +242,19 @@ bool populate_call(Json& relay, const Json& doc, CallAction action, Id device) {
             return true;
         }
         return false;
+    case CallAction::RestartRequest:
+        return true;
+    case CallAction::RestartOffer:
+    case CallAction::RestartAnswer: {
+        const auto sdp = field(doc, "sdp");
+        const auto id = parse_id(field(doc, "restart_id"));
+        if (sdp.empty() || !id || *id == Id{}) {
+            return false;
+        }
+        relay.set("sdp", sdp);
+        relay.set("restart_id", encode_id(*id));
+        return true;
+    }
     }
     return false;
 }
@@ -636,18 +658,35 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
     }
 
     void handle_call(CallKey key, std::optional<CallAction> action, std::optional<Id> target,
-                     std::string_view frame) {
+                     std::string_view frame, bool resume, std::optional<Id> resume_token) {
         if (access_expired()) {
             auth_failure(Error::Unauthenticated);
+            return;
+        }
+        if (resume) {
+            if (const auto caller = hub_.call_resume_actor(watch_, key, *resume_token)) {
+                const auto peer = store_.can_call_conversation(*caller, key.conversation);
+                if (peer && hub_.resume_call(watch_, key, *resume_token, *peer)) {
+                    return;
+                }
+                if (!peer && failure_info(peer.error().code).retryable) {
+                    const auto failure = failure_info(peer.error().code);
+                    enqueue(error_frame(failure.name, true, key.id));
+                    return;
+                }
+            }
+            enqueue(error_frame("not_found_or_forbidden", false, key.id));
             return;
         }
         if (!action) {
             auto peer = store_.can_call_conversation(*principal_, key.conversation);
             if (peer) {
-                hub_.invite(watch_, key, std::move(*peer), frame);
+                hub_.invite(watch_, key, std::move(*peer), frame, resume_token);
             } else if (peer.error().code == Error::NotFoundOrForbidden) {
+                // Blocks and call policy share one detail so a block stays indistinguishable.
                 auto rejected = call_frame(key, "call.reject");
                 rejected.set("reason", "declined");
+                rejected.set("detail", "restricted");
                 enqueue(rejected.dump());
             } else {
                 const auto detail = failure_info(peer.error().code);
@@ -672,7 +711,7 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
             return;
         }
         if (peer->account != callee ||
-            !hub_.relay_call(watch_, key, *action, target, *peer, frame)) {
+            !hub_.relay_call(watch_, key, *action, target, *peer, frame, resume_token)) {
             enqueue(error_frame("not_found_or_forbidden", false, key.id));
         }
     }
@@ -685,9 +724,19 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
         }
         const auto room = parse_id(field(doc, "conversation_id"));
         const auto action = call_action(type);
-        if (!id || *id == Id{} || !room || *room == Id{} || (!action && type != "call.invite")) {
+        const bool resume = type == "call.resume";
+        if (!id || *id == Id{} || !room || *room == Id{} || (!action && type != "call.invite" && !resume)) {
             enqueue(error_frame("invalid_argument", false, id));
             co_return;
+        }
+        std::optional<Id> resume_token;
+        if (resume || doc.contains("resume_token")) {
+            resume_token = parse_id(field(doc, "resume_token"));
+            if (!resume_token || *resume_token == Id{} ||
+                (!resume && type != "call.invite" && action != CallAction::Accept)) {
+                enqueue(error_frame("invalid_argument", false, id));
+                co_return;
+            }
         }
         std::optional<Id> target;
         if (doc.contains("target_device")) {
@@ -699,8 +748,8 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
         }
         const CallKey key{*id, *room};
         auto relay = call_frame(key, type);
-        const bool valid = action ? populate_call(relay, doc, *action, principal_->device)
-                                  : populate_invite(relay, doc, *principal_);
+        const bool valid = resume || (action ? populate_call(relay, doc, *action, principal_->device)
+                                            : populate_invite(relay, doc, *principal_));
         if (!valid) {
             enqueue(error_frame("invalid_argument", false, id));
             co_return;
@@ -717,7 +766,9 @@ class SocketSession : public std::enable_shared_from_this<SocketSession> {
         const DbAdmission admission{slots_};
         try {
             auto result = co_await coro_io::post(
-                [this, key, action, target, &frame] { handle_call(key, action, target, frame); },
+                [this, key, action, target, &frame, resume, resume_token] {
+                    handle_call(key, action, target, frame, resume, resume_token);
+                },
                 worker_.get_executor());
             result.value();
         } catch (const std::exception&) {

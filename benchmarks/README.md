@@ -33,6 +33,24 @@ macOS arm64、Homebrew Clang 23.1.6、SQLite 3.54.1、PostgreSQL 18.3。改动�
 
 空页 P50 两个后端均下降约 31%。1 KiB 写入在这组负载下基本持平。固定大页改走二进制 HTTP 后，P50 分别缩短至原来的约 1/12 和 1/5。生产连接数、RSS、跨主机网络和 TLS 的测量列在路线图中。
 
+## gRPC-Web 与 gzip
+
+用带 `--grpc_rpc=y` 的 Release 产物跑相同 16 条 64 KiB 的 Host 文本，大页窗口、持久连接、临时数据库和全部正文解码口径保持一致。需要 `protoc` 和 Python `protobuf`。PostgreSQL 需要 `LIM_PG_BINDIR` 指向本机工具目录。
+
+```sh
+python3 -B benchmarks/rpc_http.py "$server" --backend sqlite --grpc-web
+python3 -B benchmarks/rpc_http.py "$server" --backend postgresql --grpc-web
+```
+
+下表为 macOS arm64 回环、Clang 23.1.6、gRPC 1.85.4、Protobuf 36.2 的三轮中位数。每路径每轮 60 页，单位为毫秒。
+
+| 存储 | JSON-RPC P50 / P99 | 二进制 HTTP P50 / P99 | gRPC-Web P50 / P99 | gRPC-Web gzip P50 / P99 |
+| --- | ---: | ---: | ---: | ---: |
+| SQLite | 3.706 / 3.981 | 0.721 / 0.831 | 0.782 / 0.961 | 2.740 / 2.815 |
+| PostgreSQL | 4.781 / 5.040 | 1.864 / 2.062 | 1.915 / 2.081 | 3.902 / 4.024 |
+
+测试正文由重复字符构成。单页 gRPC-Web 响应体为 1,050,081 字节，协商 gzip 后约为 5.4 KB。压缩增加本机回环用时，传输收益取决于数据和链路带宽。发布仍需在真实文本、MLS 密文、TLS、弱网和媒体并发下测量。
+
 ## 256 个 WebSocket 订阅端
 
 每轮启动一套独立数据库，在 32 个双人会话和 32 个六人会话间轮流提交 1 KiB 二进制消息。256 个设备同时认证并订阅，收到提示后用 REST 拉取事件页。另建一个连接订阅全部 64 个会话，暂停读取 45 秒后检查回收情况。默认速率 20 条/秒，运行 65 秒。

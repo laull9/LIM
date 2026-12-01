@@ -8,6 +8,11 @@ export const CALL_RING_TIMEOUT = 45_000
 const CONNECT_TIMEOUT = 25_000
 const MAX_ICE_CANDIDATES = 128
 
+function measureCall(name: string, start: number) {
+  performance.clearMeasures(`lim.call.${name}`)
+  performance.measure(`lim.call.${name}`, { start, end: performance.now() })
+}
+
 type Phase = 'outgoing' | 'incoming' | 'connecting' | 'active'
 type Invite = Extract<CallSignal, { type: 'call.invite' }>
 type HangupReason = Extract<CallSignal, { type: 'call.hangup' }>['reason']
@@ -62,11 +67,26 @@ interface Session {
   abort: AbortController
   timer?: ReturnType<typeof setTimeout>
   disconnectTimer?: ReturnType<typeof setTimeout>
+  restartTimer?: ReturnType<typeof setTimeout>
+  restartId?: string
+  restartRequested?: boolean
+  preparingLocalOffer?: boolean
+  resumeToken: string
+  signalingDetached?: boolean
+  peerOffline?: boolean
+  resumeTimer?: ReturnType<typeof setTimeout>
+  statsTimer?: ReturnType<typeof setTimeout>
+  dialedAt: number
+  answeredAt?: number
+  recoveringAt?: number
+  firstAudio?: boolean
   invite?: Invite
   targetDevice?: string
   signaled: boolean
   accepted: boolean
   remoteReady: boolean
+  /** Whether a TURN server was offered, so failures can blame the network instead of config. */
+  relay: boolean
   localIce: RTCIceCandidateInit[]
   remoteIce: RTCIceCandidateInit[]
   pc?: RTCPeerConnection
@@ -86,6 +106,9 @@ function stopTracks(stream?: MediaStream) {
 }
 
 function microphoneError(error: unknown) {
+  if (typeof window !== 'undefined' && window.isSecureContext === false) {
+    return '浏览器只在 HTTPS 或 localhost 页面开放麦克风，请改用 HTTPS 地址打开 LIM。'
+  }
   if (error instanceof DOMException) {
     if (error.name === 'NotAllowedError' || error.name === 'SecurityError') {
       return '麦克风权限受限，请在浏览器中允许麦克风。'
@@ -102,6 +125,16 @@ function outcomeFor(reason: HangupReason, startedAt: number | undefined): CallRe
   if (reason === 'timeout') return 'missed'
   if (reason === 'cancel') return 'canceled'
   return reason === 'normal' && startedAt !== undefined ? 'completed' : 'failed'
+}
+
+const REJECT_DETAIL: Record<string, string> = {
+  offline: '对方当前不在线，暂时无法接通。',
+  restricted: '对方的通话设置不接受你的来电，请先互加联系人。',
+}
+
+function connectionIssue(relay: boolean) {
+  return relay ? '语音连接失败，请检查双方网络后重试。'
+    : '无法建立点对点语音连接。双方不在同一网络时，需要服务器配置 STUN/TURN。'
 }
 
 function level(meter?: Meter) {
@@ -155,7 +188,8 @@ export class CallController {
         inputId: '', outputId: '', playbackBlocked: false },
       phase: direction, abort: new AbortController(), invite,
       targetDevice: invite?.from_device, signaled: direction === 'incoming', accepted: false,
-      remoteReady: false, localIce: [], remoteIce: [],
+      remoteReady: false, relay: false, localIce: [], remoteIce: [], resumeToken: crypto.randomUUID(),
+      dialedAt: performance.now(),
     }
     this.#session = session
     pauseAllVoicePlayers()
@@ -165,6 +199,7 @@ export class CallController {
 
   #send(session: Session, body: SignalBody) {
     const directed = body.type === 'call.ringing' || body.type === 'call.accept' || body.type === 'call.ice'
+      || body.type.startsWith('call.restart_')
     const target = directed ? { target_device: session.targetDevice } : {}
     return this.#transport?.send({ v: 1, call_id: session.info.id, conversation_id: session.info.roomId, ...target, ...body }) ?? false
   }
@@ -191,7 +226,7 @@ export class CallController {
       const sdp = pc.localDescription?.sdp
       if (!sdp) throw new Error('Missing local offer')
       session.signaled = true
-      if (!this.#send(session, { type: 'call.invite', media: 'audio', sdp,
+      if (!this.#send(session, { type: 'call.invite', media: 'audio', sdp, resume_token: session.resumeToken,
         mls_epoch: conversation.profile === 'mls' ? conversation.epoch : undefined })) {
         session.signaled = false
         throw new Error('Signaling unavailable')
@@ -209,6 +244,7 @@ export class CallController {
   async acceptCall() {
     const session = this.#session
     if (session?.phase !== 'incoming' || !session.invite) return
+    session.answeredAt = performance.now()
     this.#stopRingtone(session)
     this.#update(session, 'connecting', { ringing: false })
     this.#audioContext(session)
@@ -221,11 +257,12 @@ export class CallController {
       session.abort.signal.throwIfAborted()
       const sdp = pc.localDescription?.sdp
       if (!sdp) throw new Error('Missing local answer')
-      if (!this.#send(session, { type: 'call.accept', sdp, device_id: this.#options.deviceId })) {
+      if (!this.#send(session, { type: 'call.accept', sdp, device_id: this.#options.deviceId,
+        resume_token: session.resumeToken })) {
         throw new Error('Signaling unavailable')
       }
       session.accepted = true
-      this.#deadline(session, CONNECT_TIMEOUT, () => this.hangup('failed'))
+      this.#deadline(session, CONNECT_TIMEOUT, () => this.#lose(session))
       this.#flushLocalIce(session)
       this.#monitorConnection(session, pc)
     } catch (error) {
@@ -258,14 +295,18 @@ export class CallController {
 
     switch (frame.type) {
       case 'call.ringing':
-        if (session.phase === 'outgoing') this.#update(session, 'outgoing', { ringing: true })
+        if (session.phase === 'outgoing' && !session.info.ringing) {
+          measureCall('dial-to-ring', session.dialedAt)
+          this.#update(session, 'outgoing', { ringing: true })
+        }
         break
       case 'call.accept':
         if (session.phase !== 'outgoing' || !session.pc || !session.signaled || frame.device_id === this.#options.deviceId) return
         session.targetDevice = frame.device_id
         session.accepted = true
+        session.answeredAt = performance.now()
         this.#update(session, 'connecting', { ringing: false })
-        this.#deadline(session, CONNECT_TIMEOUT, () => this.hangup('failed'))
+        this.#deadline(session, CONNECT_TIMEOUT, () => this.#lose(session))
         try {
           await this.#setRemote(session, session.pc, { type: 'answer', sdp: frame.sdp })
           this.#flushLocalIce(session)
@@ -282,8 +323,10 @@ export class CallController {
         if (session.phase === 'outgoing') {
           // Only the ringing peer can confirm that someone actually declined the call.
           const declined = frame.reason === 'declined' && session.info.ringing
-          this.#end(session, declined ? 'declined' : 'failed', !declined,
-            frame.reason === 'busy' ? '对方正在通话。' : undefined)
+          const issue = frame.reason === 'busy' ? '对方正在通话。'
+            : declined ? undefined
+            : REJECT_DETAIL[frame.detail ?? ''] ?? '对方暂时无法接听。'
+          this.#end(session, declined ? 'declined' : 'failed', !declined, issue)
         } else if (session.info.direction === 'incoming' && !session.accepted) {
           this.reset()
         }
@@ -291,9 +334,43 @@ export class CallController {
       case 'call.ice':
         await this.#receiveIce(session, frame.candidate)
         break
+      case 'call.restart_request':
+        if (session.info.direction === 'outgoing') await this.#restart(session, true)
+        break
+      case 'call.restart_offer':
+        await this.#answerRestart(session, frame)
+        break
+      case 'call.restart_answer':
+        if (session.pc && session.info.direction === 'outgoing' && session.restartId === frame.restart_id) {
+          try {
+            await this.#setRemote(session, session.pc, { type: 'answer', sdp: frame.sdp })
+            session.restartId = undefined
+            this.#monitorConnection(session, session.pc)
+          } catch {
+            this.#lose(session)
+          }
+        }
+        break
+      case 'call.resume':
+        break
+      case 'call.resumed': {
+        session.peerOffline = !frame.peer_online
+        if (!frame.peer_online) break
+        session.signalingDetached = false
+        clearTimeout(session.resumeTimer)
+        session.resumeTimer = undefined
+        if (session.pc && session.disconnectTimer !== undefined && !session.restartId) {
+          clearTimeout(session.disconnectTimer)
+          clearTimeout(session.restartTimer)
+          session.disconnectTimer = undefined
+          session.restartRequested = false
+          if (session.pc.connectionState !== 'connected') this.#scheduleRecovery(session, 0)
+        }
+        break
+      }
       case 'call.hangup':
         this.#end(session, outcomeFor(frame.reason, session.info.startedAt),
-          frame.reason === 'timeout' && session.info.direction === 'outgoing')
+          (frame.reason === 'timeout' || frame.reason === 'failed') && session.info.direction === 'outgoing')
         break
     }
   }
@@ -317,13 +394,25 @@ export class CallController {
     const session = this.#session
     if (session && session.phase !== 'active') {
       this.#end(session, 'failed', session.info.direction === 'outgoing', '实时连接已断开。')
+    } else if (session && session.resumeTimer === undefined) {
+      session.signalingDetached = true
+      session.resumeTimer = setTimeout(() => this.#lose(session), 12_000)
     }
+  }
+
+  signalingRestored() {
+    const session = this.#session
+    if (session?.signalingDetached) this.#send(session, { type: 'call.resume', resume_token: session.resumeToken })
   }
 
   signalingError(callId: string, error: LimError) {
     const session = this.#session
     if (session?.info.id !== callId) return
-    if (session.phase === 'outgoing' || session.phase === 'connecting') {
+    // After acceptance, a retryable error usually drops one ICE frame; other pairs or the
+    // connect deadline decide the call instead of a single throttled relay.
+    const transient = error.retryable && session.accepted
+    if (!transient && (session.phase === 'outgoing' || session.phase === 'connecting')) {
+      if (session.signaled) this.#send(session, { type: 'call.hangup', reason: 'failed' })
       this.#end(session, 'failed', session.info.direction === 'outgoing', explain(error))
     } else {
       this.#update(session, session.phase, { issue: explain(error) })
@@ -352,9 +441,17 @@ export class CallController {
     }
   }
 
+  #lose(session: Session) {
+    if (this.#session !== session) return
+    if (session.signaled) this.#send(session, { type: 'call.hangup', reason: 'failed' })
+    const issue = session.info.startedAt === undefined ? connectionIssue(session.relay)
+      : '语音连接已中断，请检查网络后重新拨打。'
+    this.#end(session, 'failed', session.info.direction === 'outgoing', issue)
+  }
+
   #fail(session: Session, error: unknown) {
     if (this.#session !== session) return
-    const persist = session.info.direction === 'outgoing' || session.signaled
+    const persist = session.info.direction === 'outgoing'
     if (session.signaled) this.#send(session, { type: 'call.hangup', reason: 'failed' })
     this.#end(session, 'failed', persist, microphoneError(error))
   }
@@ -364,6 +461,9 @@ export class CallController {
     session.abort.abort()
     clearTimeout(session.timer)
     clearTimeout(session.disconnectTimer)
+    clearTimeout(session.restartTimer)
+    clearTimeout(session.resumeTimer)
+    clearTimeout(session.statsTimer)
     const { pc, audio, audioContext } = session
     if (pc) {
       pc.onicecandidate = pc.ontrack = pc.onconnectionstatechange = null
@@ -413,25 +513,31 @@ export class CallController {
 
   async #prepare(session: Session) {
     const { signal } = session.abort
-    const stream = await this.#capture(session, session.info.inputId)
-    if (signal.aborted) {
-      stopTracks(stream)
-      signal.throwIfAborted()
-    }
-    session.stream = stream
+    const capture = this.#capture(session, session.info.inputId).then((stream) => {
+      if (signal.aborted) {
+        stopTracks(stream)
+        signal.throwIfAborted()
+      }
+      session.stream = stream
+      return stream
+    })
+    const [stream, iceServers] = await Promise.all([capture, this.#options.iceServers(signal)])
+    signal.throwIfAborted()
     const track = stream.getAudioTracks()[0]
     if (!track) throw new Error('Missing audio track')
     track.enabled = !session.info.muted
     session.micMeter = this.#makeMeter(session, stream)
-    const iceServers = await this.#options.iceServers(signal)
-    signal.throwIfAborted()
+    session.relay = iceServers.some(({ urls }) =>
+      (Array.isArray(urls) ? urls : [urls]).some((url) => /^turns?:/i.test(url)))
     const pc = (this.#options.peerConnection ?? ((config) => new RTCPeerConnection(config)))({ iceServers })
     session.pc = pc
     session.sender = pc.addTrack(track, stream)
     pc.onicecandidate = ({ candidate }) => {
       if (!candidate?.candidate || this.#session !== session) return
       const value = candidate.toJSON()
-      if (session.accepted) this.#send(session, { type: 'call.ice', candidate: { ...value, candidate: candidate.candidate } })
+      if (session.accepted && !session.preparingLocalOffer) {
+        this.#send(session, { type: 'call.ice', candidate: { ...value, candidate: candidate.candidate } })
+      }
       else if (session.localIce.length < MAX_ICE_CANDIDATES) session.localIce.push(value)
     }
     pc.ontrack = ({ track: remoteTrack, streams }) => {
@@ -447,6 +553,7 @@ export class CallController {
   }
 
   async #setRemote(session: Session, pc: RTCPeerConnection, description: RTCSessionDescriptionInit) {
+    session.remoteReady = false
     await pc.setRemoteDescription(description)
     session.abort.signal.throwIfAborted()
     while (session.remoteIce.length) {
@@ -474,20 +581,112 @@ export class CallController {
     await pc.addIceCandidate(candidate).catch(() => undefined)
   }
 
+  async #restart(session: Session, requestedByPeer = false) {
+    const pc = session.pc
+    if (this.#session !== session || !pc || session.info.startedAt === undefined
+      || session.restartRequested || session.restartId || !this.#transport?.online()
+      || session.signalingDetached || session.peerOffline
+      || (!requestedByPeer && pc.connectionState === 'connected')) return
+    session.restartRequested = true
+    if (session.info.direction === 'incoming') {
+      this.#send(session, { type: 'call.restart_request' })
+      return
+    }
+    const id = crypto.randomUUID()
+    session.restartId = id
+    session.preparingLocalOffer = true
+    session.remoteReady = false
+    this.#scheduleRecovery(session, 0)
+    try {
+      const offer = await pc.createOffer({ iceRestart: true })
+      session.abort.signal.throwIfAborted()
+      await pc.setLocalDescription(offer)
+      session.abort.signal.throwIfAborted()
+      const sdp = pc.localDescription?.sdp
+      if (!sdp || !this.#send(session, { type: 'call.restart_offer', restart_id: id, sdp })) this.#lose(session)
+      session.preparingLocalOffer = false
+      this.#flushLocalIce(session)
+    } catch {
+      this.#lose(session)
+    }
+  }
+
+  async #answerRestart(session: Session, frame: Extract<CallSignal, { type: 'call.restart_offer' }>) {
+    const pc = session.pc
+    if (!pc || session.info.direction !== 'incoming' || session.info.startedAt === undefined || session.restartId) return
+    session.restartId = frame.restart_id
+    session.restartRequested = true
+    session.preparingLocalOffer = true
+    this.#scheduleRecovery(session, 0)
+    try {
+      await this.#setRemote(session, pc, { type: 'offer', sdp: frame.sdp })
+      const answer = await pc.createAnswer()
+      session.abort.signal.throwIfAborted()
+      await pc.setLocalDescription(answer)
+      session.abort.signal.throwIfAborted()
+      const sdp = pc.localDescription?.sdp
+      if (!sdp || !this.#send(session, { type: 'call.restart_answer', restart_id: frame.restart_id, sdp })) this.#lose(session)
+      session.restartId = undefined
+      session.preparingLocalOffer = false
+      this.#flushLocalIce(session)
+      this.#monitorConnection(session, pc)
+    } catch {
+      this.#lose(session)
+    }
+  }
+
+  #scheduleRecovery(session: Session, delay: number) {
+    if (session.disconnectTimer !== undefined) return
+    session.recoveringAt ??= performance.now()
+    this.#update(session, session.phase, { issue: '语音连接暂时中断，正在恢复。' })
+    session.restartTimer = setTimeout(() => void this.#restart(session), delay)
+    session.disconnectTimer = setTimeout(() => this.#lose(session),
+      session.signalingDetached || session.peerOffline ? 12_000 : 8_000)
+  }
+
+  #startStats(session: Session, pc: RTCPeerConnection) {
+    if (session.statsTimer !== undefined || typeof pc.getStats !== 'function') return
+    const sample = async () => {
+      if (this.#session !== session) return
+      try {
+        const report = await pc.getStats()
+        if (this.#session !== session) return
+        if (!session.firstAudio && session.answeredAt !== undefined) {
+          report.forEach((stat) => {
+            if (stat.type === 'inbound-rtp' && stat.kind === 'audio' && stat.packetsReceived > 0 && !session.firstAudio) {
+              session.firstAudio = true
+              measureCall('answer-to-audio', session.answeredAt!)
+            }
+          })
+        }
+      } finally {
+        if (this.#session === session && !session.firstAudio) {
+          session.statsTimer = setTimeout(() => void sample().catch(() => undefined), 200)
+        }
+      }
+    }
+    session.statsTimer = setTimeout(() => void sample().catch(() => undefined), 0)
+  }
+
   #monitorConnection(session: Session, pc: RTCPeerConnection) {
     if (this.#session !== session || !session.accepted) return
     if (pc.connectionState === 'connected') {
+      if (session.restartId) return
       clearTimeout(session.timer)
       clearTimeout(session.disconnectTimer)
+      clearTimeout(session.restartTimer)
       session.disconnectTimer = undefined
+      session.restartRequested = false
+      if (session.recoveringAt !== undefined) {
+        measureCall('ice-recovery', session.recoveringAt)
+        session.recoveringAt = undefined
+      }
+      this.#startStats(session, pc)
       this.#update(session, 'active', { startedAt: session.info.startedAt ?? performance.now(), issue: undefined })
-    } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-      this.hangup('failed')
-    } else if (pc.connectionState === 'disconnected' && session.disconnectTimer === undefined) {
-      this.#update(session, session.phase, { issue: '语音连接暂时中断，正在恢复。' })
-      session.disconnectTimer = setTimeout(() => {
-        if (this.#session === session) this.hangup('failed')
-      }, 8_000)
+    } else if (pc.connectionState === 'closed' || (pc.connectionState === 'failed' && session.info.startedAt === undefined)) {
+      this.#lose(session)
+    } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+      this.#scheduleRecovery(session, pc.connectionState === 'failed' ? 0 : 1_200)
     }
   }
 

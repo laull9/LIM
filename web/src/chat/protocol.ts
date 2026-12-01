@@ -1,4 +1,6 @@
 import { z } from 'zod'
+import type { DescMessage, MessageInitShape } from '@bufbuild/protobuf'
+import { decodeGrpcReply, decodeRpcId, encodeGrpcMessage, encodeRpcId, GRPC_WEB } from './grpc-wire'
 
 export const uuid = z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
 export const sequence = z.string().regex(/^(0|[1-9][0-9]{0,18})$/)
@@ -195,7 +197,10 @@ const mediaInit = z.object({
   media_id: uuid,
   chunk_size: z.number().int().positive(),
   max_bytes: z.number().int().positive(),
+  resume: z.boolean().optional(),
 })
+const mediaUploadProgress = z.object({ complete: z.boolean(), received: z.array(z.number().int().nonnegative()).max(64) })
+type MediaUpload = { key: string; session: z.infer<typeof mediaInit>; received: Set<number> }
 const errorDetail = z.object({
   code: z.number().int(),
   message: z.string(),
@@ -233,6 +238,7 @@ export type RegisterCredentials = AccountCredentials & { display_name: string; e
 export const MAX_MEDIA_BYTES = 20 * 1024 * 1024
 const MEDIA_DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024
 const SINGLE_UPLOAD_MAX_BYTES = 384 * 1024
+const PREVIEW_REQUEST_MAX_BYTES = 64 * 1024 + 16
 
 const rpcErrorKinds: Partial<Record<number, string>> = {
   [-32001]: 'unauthenticated',
@@ -461,6 +467,10 @@ export function refresh(refresh_token: string, signal: AbortSignal) {
 export class LimClient {
   #token: string
   #refreshing?: Promise<string>
+  #ice?: { generation: string; expires: number; servers: RTCIceServer[] }
+  #grpcEnabled = false
+  readonly #mediaUploads = new WeakMap<Blob, MediaUpload>()
+  #backgroundMediaLimit = 2
   readonly #refresh: ((signal: AbortSignal) => Promise<string>) | undefined
 
   constructor(token: string, refreshAccess?: (signal: AbortSignal) => Promise<string>) {
@@ -488,6 +498,10 @@ export class LimClient {
     this.#token = token
   }
 
+  setCallActive(active: boolean) {
+    this.#backgroundMediaLimit = active ? 1 : 2
+  }
+
   async #request(path: string, options: RequestInit, signal: AbortSignal, timeoutMs = 15_000) {
     const token = this.#token
     try {
@@ -503,6 +517,38 @@ export class LimClient {
     return rpc(method, params, schema, signal, (path, options, currentSignal) => (
       this.#request(path, options, currentSignal)
     ))
+  }
+
+  async #grpc<In extends DescMessage, Out extends DescMessage>(
+    method: string, input: In, output: Out, value: MessageInitShape<In>, signal: AbortSignal,
+  ) {
+    const { create, fromBinary, toBinary } = await import('@bufbuild/protobuf')
+    const body = encodeGrpcMessage(toBinary(input, create(input, value)))
+    const call = async () => {
+      const headers = new Headers({ 'Content-Type': GRPC_WEB, 'X-Grpc-Web': '1' })
+      if (typeof DecompressionStream !== 'undefined') headers.set('grpc-accept-encoding', 'gzip')
+      const response = await this.#request(`/lim.rpc.v1.Chat/${method}`, { method: 'POST', headers, body }, signal)
+      const bytes = await decodeGrpcReply(response, signal)
+      try {
+        return fromBinary(output, bytes)
+      } catch {
+        throw new LimError('invalid_response')
+      }
+    }
+    const token = this.#token
+    try {
+      try {
+        return await call()
+      } catch (error) {
+        if (!this.#refresh || !(error instanceof LimError) || error.kind !== 'unauthenticated') throw error
+        await this.refreshAccess(signal, token)
+        return await call()
+      }
+    } catch (error) {
+      if (!(error instanceof LimError) || error.kind !== 'unsupported_endpoint') throw error
+      this.#grpcEnabled = false
+      return undefined
+    }
   }
 
   loginMethods(generation: string, signal: AbortSignal) {
@@ -600,12 +646,18 @@ export class LimClient {
   }
 
   async iceServers(generation: string, signal: AbortSignal): Promise<RTCIceServer[]> {
+    signal.throwIfAborted()
+    if (this.#ice?.generation === generation && performance.now() < this.#ice.expires) return this.#ice.servers
     try {
+      const started = performance.now()
       const response = await this.#request('/v1/rtc/ice-servers', {
         headers: { 'LIM-Generation': generation, Accept: 'application/json' },
       }, signal)
       if (response.headers.get('Content-Type')?.includes('text/html')) return []
-      return parse(iceConfig, await json(response)).ice_servers
+      const { ice_servers: servers, ttl_seconds: lifetime } = parse(iceConfig, await json(response))
+      signal.throwIfAborted()
+      this.#ice = { generation, expires: started + Math.max(0, lifetime - 30) * 1000, servers }
+      return servers
     } catch (error) {
       if (error instanceof LimError && ['unsupported_endpoint', 'not_found'].includes(error.kind)) return []
       throw error
@@ -627,6 +679,34 @@ export class LimClient {
   }
 
   async conversations(generation: string, signal: AbortSignal) {
+    if (this.#grpcEnabled) {
+      const { ListRequestSchema, ListReplySchema } = await import('./generated/lim_rpc_pb')
+      const entries: Conversation[] = []
+      let cursor: string | undefined
+      do {
+        const page = await this.#grpc('ListConversations', ListRequestSchema, ListReplySchema, {
+          generation: encodeRpcId(generation), after: cursor ? encodeRpcId(cursor) : undefined,
+        }, signal)
+        if (!page) break
+        if (decodeRpcId(page.generation) !== generation) throw new LimError('recovery_required')
+        const next = page.nextAfter.length ? decodeRpcId(page.nextAfter) : undefined
+        if (next && cursor && next <= cursor) throw new LimError('invalid_response')
+        for (const room of page.conversations) {
+          const group = room.groupInstance.length ? decodeRpcId(room.groupInstance) : undefined
+          entries.push(parse(conversation, {
+            conversation_id: decodeRpcId(room.id), after: room.after.toString(),
+            last_seq: room.lastSequence.toString(), read_seq: room.readSequence.toString(),
+            profile: group ? 'mls' : 'host', group_instance_id: group, epoch: room.epoch?.toString(),
+            rekey_required: group ? room.rekeyRequired : undefined, title: room.kind ? room.title : undefined,
+            kind: room.kind || undefined, members: room.kind ? room.members.map((member) => ({
+              account: decodeRpcId(member.id), username: member.username, display_name: member.displayName,
+            })) : undefined,
+          }))
+        }
+        if (!next) return entries
+        cursor = next
+      } while (cursor)
+    }
     try {
       return (await this.catalog(generation, signal)).conversations
     } catch (error) {
@@ -661,6 +741,35 @@ export class LimClient {
   }
 
   async eventsBinary(generation: string, room: string, after: string, upTo: string | undefined, signal: AbortSignal) {
+    if (this.#grpcEnabled) {
+      const { Content, ReadRequestSchema, ReadReplySchema } = await import('./generated/lim_rpc_pb')
+      const page = await this.#grpc('ReadEvents', ReadRequestSchema, ReadReplySchema, {
+        generation: encodeRpcId(generation), conversation: encodeRpcId(room),
+        after: BigInt(after), upTo: upTo === undefined ? undefined : BigInt(upTo),
+      }, signal)
+      if (page) {
+        if (decodeRpcId(page.generation) !== generation) throw new LimError('recovery_required')
+        if (decodeRpcId(page.conversation) !== room || page.events.length > 100) throw new LimError('invalid_response')
+        const kinds: Partial<Record<number, EventHeader['content_type']>> = {
+          [Content.TEXT]: 'text/plain', [Content.JSON]: 'application/json',
+          [Content.BINARY]: 'application/octet-stream', [Content.MLS]: 'mls',
+        }
+        const events = page.events.map((item): BinaryEvent => ({
+          header: parse(eventHeader, {
+            v: 1, type: item.mlsCommit ? 'event.mls_commit' : 'event.message',
+            recovery_generation: generation, conversation_id: room, conversation_seq: item.sequence.toString(),
+            device_id: decodeRpcId(item.senderDevice), account_id: decodeRpcId(item.senderAccount),
+            username: item.username, display_name: item.displayName,
+            client_message_id: decodeRpcId(item.clientMessageId), created_at: Number(item.createdAt),
+            profile: item.content === Content.MLS ? 'mls' : 'host', content_type: kinds[item.content],
+            group_instance_id: item.groupInstance.length ? decodeRpcId(item.groupInstance) : undefined,
+            epoch: item.epoch?.toString(),
+          }),
+          payload: item.payload as Uint8Array<ArrayBuffer>,
+        }))
+        return this.#validatedPage(events, generation, room, after, upTo, parse(sequence, page.upTo.toString()))
+      }
+    }
     const query = new URLSearchParams({ after_seq: after })
     if (upTo !== undefined) query.set('up_to', upTo)
     const response = await this.#request(`/v1/conversations/${room}/events?${query}`, {
@@ -672,6 +781,10 @@ export class LimClient {
     if (response.headers.get('LIM-Generation') !== generation) throw new LimError('recovery_required')
     const high = parse(sequence, response.headers.get('LIM-Up-To'))
     const events = unpackEventPage(await response.arrayBuffer().catch(() => { throw new LimError('network', true) }))
+    return this.#validatedPage(events, generation, room, after, upTo, high)
+  }
+
+  #validatedPage(events: BinaryEvent[], generation: string, room: string, after: string, upTo: string | undefined, high: string) {
     let next = BigInt(after)
     for (const { header } of events) {
       next += 1n
@@ -684,6 +797,22 @@ export class LimClient {
   }
 
   async sendBinary(header: SendRecord, payload: Uint8Array, signal: AbortSignal) {
+    if (this.#grpcEnabled) {
+      const { Content, SendRequestSchema, SendReplySchema } = await import('./generated/lim_rpc_pb')
+      const reply = await this.#grpc('SendMessage', SendRequestSchema, SendReplySchema, {
+        generation: encodeRpcId(header.recovery_generation), conversation: encodeRpcId(header.conversation_id),
+        clientMessageId: encodeRpcId(header.client_message_id), payload,
+        content: header.profile === 'mls' ? Content.MLS : header.content_type === 'text/plain' ? Content.TEXT : Content.JSON,
+        groupInstance: header.profile === 'mls' ? encodeRpcId(header.group_instance_id) : undefined,
+        epoch: header.profile === 'mls' ? BigInt(header.epoch) : undefined,
+      }, signal)
+      if (reply) {
+        if (decodeRpcId(reply.generation) !== header.recovery_generation || decodeRpcId(reply.conversation) !== header.conversation_id) {
+          throw new LimError('invalid_response')
+        }
+        return parse(receipt, { seq: reply.sequence.toString(), replayed: reply.replayed })
+      }
+    }
     const response = await this.#request(`/v1/conversations/${header.conversation_id}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/vnd.lim.record', 'LIM-Generation': header.recovery_generation },
@@ -708,9 +837,14 @@ export class LimClient {
     return parse(schema, await json(response))
   }
 
-  catalog(generation: string, signal: AbortSignal) {
-    return this.rest('/v1/sync/catalog', generation,
-      z.object({ conversations: z.array(conversation) }), signal)
+  async catalog(generation: string, signal: AbortSignal) {
+    const response = await this.#request('/v1/sync/catalog', {
+      headers: { 'LIM-Generation': generation, 'Content-Type': 'application/json' },
+    }, signal)
+    if (response.headers.get('Content-Type')?.includes('text/html')) throw new LimError('unsupported_endpoint')
+    const catalog = parse(z.object({ conversations: z.array(conversation) }), await json(response))
+    this.#grpcEnabled = response.headers.get('LIM-RPC-Transport') === 'grpc-web'
+    return catalog
   }
 
   registerIdentity(generation: string, identity: PublishedIdentity, signal: AbortSignal) {
@@ -811,32 +945,72 @@ export class LimClient {
       return parse(mediaMeta, await json(response))
     }
 
-    const initResp = await this.#request(`/v1/conversations/${room}/media-uploads`, {
-      method: 'POST',
-      headers: {
-        'LIM-Generation': generation,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ mime_type: safeMime, filename }),
-    }, signal)
-    const session = parse(mediaInit, await json(initResp))
+    const uploads = `/v1/conversations/${room}/media-uploads`
+    const uploadKey = JSON.stringify([generation, room, filename, safeMime])
+    let transfer = this.#mediaUploads.get(blob)
+    const resume = transfer?.key === uploadKey
+    if (!transfer || !resume) {
+      const initResp = await this.#request(uploads, {
+        method: 'POST',
+        headers: { 'LIM-Generation': generation, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mime_type: safeMime, filename }),
+      }, signal)
+      transfer = { key: uploadKey, session: parse(mediaInit, await json(initResp)), received: new Set() }
+      this.#mediaUploads.set(blob, transfer)
+    }
+    const { session, received } = transfer
+    if (blob.size > session.max_bytes) throw new LimError('payload_too_large')
     const chunkSize = Math.min(session.chunk_size, SINGLE_UPLOAD_MAX_BYTES)
     const totalChunks = Math.ceil(blob.size / chunkSize)
-    for (let index = 0; index < totalChunks; index += 1) {
-      signal.throwIfAborted()
-      const start = index * chunkSize
-      const chunk = blob.slice(start, Math.min(blob.size, start + chunkSize))
-      await this.#request(`/v1/conversations/${room}/media-uploads/${session.media_id}/chunks/${index}`, {
-        method: 'PUT',
-        headers: {
-          'LIM-Generation': generation,
-          'Content-Type': 'application/octet-stream',
-        },
-        body: chunk,
-      }, signal, 30_000)
-      onProgress?.(Math.min(95, Math.round(((index + 1) / totalChunks) * 95)))
+    if (totalChunks > 64) throw new LimError('payload_too_large')
+    const path = `${uploads}/${session.media_id}`
+    if (resume && session.resume) {
+      const response = await this.#request(path, { headers: { 'LIM-Generation': generation } }, signal)
+      const progress = parse(mediaUploadProgress, await json(response))
+      if (progress.received.some((index) => index >= totalChunks)
+        || new Set(progress.received).size !== progress.received.length
+        || (progress.complete && progress.received.length !== totalChunks)) throw new LimError('invalid_response')
+      received.clear()
+      progress.received.forEach((index) => received.add(index))
     }
-    const doneResp = await this.#request(`/v1/conversations/${room}/media-uploads/${session.media_id}/complete`, {
+    let next = 0
+    const group = new AbortController()
+    const active = AbortSignal.any([signal, group.signal])
+    const sendChunks = async () => {
+      try {
+        while (next < totalChunks) {
+          active.throwIfAborted()
+          const index = next++
+          if (received.has(index)) continue
+          const start = index * chunkSize
+          const chunk = blob.slice(start, Math.min(blob.size, start + chunkSize))
+          for (let attempt = 0;; attempt += 1) {
+            try {
+              await this.#request(`${path}/chunks/${index}`, {
+                method: 'PUT',
+                headers: { 'LIM-Generation': generation, 'Content-Type': 'application/octet-stream' },
+                body: chunk,
+              }, active, 30_000)
+              break
+            } catch (error) {
+              if (attempt >= 2 || !(error instanceof LimError) || !error.retryable) throw error
+              await delay(200 * 2 ** attempt, active)
+            }
+          }
+          received.add(index)
+          onProgress?.(Math.round(received.size / totalChunks * 95))
+        }
+      } catch (error) {
+        group.abort(error)
+        throw error
+      }
+    }
+    if (received.size) onProgress?.(Math.round(received.size / totalChunks * 95))
+    const workers = Array.from({ length: Math.min(this.#backgroundMediaLimit, totalChunks - received.size) }, sendChunks)
+    await Promise.allSettled(workers)
+    active.throwIfAborted()
+
+    const doneResp = await this.#request(`${path}/complete`, {
       method: 'POST',
       headers: {
         'LIM-Generation': generation,
@@ -844,39 +1018,72 @@ export class LimClient {
       },
       body: JSON.stringify({ chunks: totalChunks }),
     }, signal)
+    const media = parse(mediaMeta, await json(doneResp))
+    if (media.media_id !== session.media_id || media.conversation_id !== room || media.size !== blob.size) {
+      throw new LimError('invalid_response')
+    }
+    this.#mediaUploads.delete(blob)
     onProgress?.(100)
-    return parse(mediaMeta, await json(doneResp))
+    return media
   }
 
-  async fetchMedia(generation: string, room: string, mediaId: string, signal: AbortSignal): Promise<Blob> {
-    const parts: ArrayBuffer[] = []
-    let total: number | undefined
-    let type = ''
-    let offset = 0
-    do {
-      const endRequested = Math.min(offset + MEDIA_DOWNLOAD_CHUNK_BYTES, total ?? MAX_MEDIA_BYTES) - 1
-      const response = await this.#request(`/v1/conversations/${room}/media/${mediaId}`, {
-        method: 'GET',
-        headers: { 'LIM-Generation': generation, Range: `bytes=${offset}-${endRequested}` },
-      }, signal, 60_000)
-      if (offset === 0) type = response.headers.get('Content-Type') ?? ''
-      if (response.status === 200 && offset === 0) {
+  async #readMediaRange(
+    generation: string, room: string, mediaId: string, offset: number, endRequested: number,
+    signal: AbortSignal, maxBytes: number, total?: number, allowFull = false,
+  ) {
+    const response = await this.#request(`/v1/conversations/${room}/media/${mediaId}`, {
+      method: 'GET', cache: 'no-store',
+      priority: maxBytes <= PREVIEW_REQUEST_MAX_BYTES ? 'low' : 'auto',
+      headers: { 'LIM-Generation': generation, Range: `bytes=${offset}-${endRequested}` },
+    }, signal, 60_000)
+    try {
+      const type = response.headers.get('Content-Type') ?? ''
+      if (allowFull && response.status === 200) {
+        if (Number(response.headers.get('Content-Length')) > maxBytes) throw new LimError('invalid_response')
         const bytes = await response.arrayBuffer()
-        if (bytes.byteLength > MAX_MEDIA_BYTES) throw new LimError('invalid_response')
-        return new Blob([bytes], { type })
+        if (bytes.byteLength > maxBytes) throw new LimError('invalid_response')
+        return { bytes, size: bytes.byteLength, type }
       }
       const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') ?? '')
       if (response.status !== 206 || !range) throw new LimError('invalid_response')
       const start = Number(range[1])
       const end = Number(range[2])
       const size = Number(range[3])
-      if (start !== offset || size < 1 || size > MAX_MEDIA_BYTES || (total !== undefined && size !== total)
+      if (start !== offset || size < 1 || size > maxBytes || (total !== undefined && size !== total)
         || end !== Math.min(endRequested, size - 1)) throw new LimError('invalid_response')
       const bytes = await response.arrayBuffer()
       if (bytes.byteLength !== end - start + 1) throw new LimError('invalid_response')
+      return { bytes, size, type }
+    } finally {
+      if (response.body && !response.bodyUsed) void response.body.cancel().catch(() => undefined)
+    }
+  }
+
+  async fetchMediaRange(
+    generation: string, room: string, mediaId: string, offset: number, length: number,
+    total: number, signal: AbortSignal,
+  ) {
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || !Number.isSafeInteger(total)
+      || offset < 0 || length < 1 || length > MEDIA_DOWNLOAD_CHUNK_BYTES || total > MAX_MEDIA_BYTES
+      || offset + length > total) throw new LimError('invalid_argument')
+    const end = offset + length - 1
+    return (await this.#readMediaRange(generation, room, mediaId, offset, end, signal, total, total)).bytes
+  }
+
+  async fetchMedia(generation: string, room: string, mediaId: string, signal: AbortSignal, maxBytes = MAX_MEDIA_BYTES): Promise<Blob> {
+    const parts: ArrayBuffer[] = []
+    let total: number | undefined
+    let type = ''
+    let offset = 0
+    do {
+      const endRequested = Math.min(offset + MEDIA_DOWNLOAD_CHUNK_BYTES, total ?? maxBytes) - 1
+      const { bytes, size, type: partType } = await this.#readMediaRange(
+        generation, room, mediaId, offset, endRequested, signal, maxBytes, total, offset === 0,
+      )
+      if (offset === 0) type = partType
       parts.push(bytes)
       total = size
-      offset = end + 1
+      offset += bytes.byteLength
     } while (offset < total)
     return new Blob(parts, { type })
   }

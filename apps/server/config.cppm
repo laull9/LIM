@@ -65,6 +65,7 @@ struct Config {
     StorageOptions storage;
     Id generation;
     std::uint16_t port = 7400;
+    std::optional<std::uint16_t> grpc_port;
     Digest operator_digest;
     std::vector<Device> devices;
     std::vector<std::string> allowed_origins;
@@ -295,6 +296,9 @@ Config load_config(const std::filesystem::path& path) {
     Config config{};
     config.generation = id_field(doc, "generation");
     config.operator_digest = digest_field(doc, "operator_token_sha256");
+#ifdef LIM_GRPC_RPC
+    config.grpc_port = 0;
+#endif
 
     if (doc.contains("port")) {
         const auto port = json_integer(doc["port"]);
@@ -302,6 +306,20 @@ Config load_config(const std::filesystem::path& path) {
             throw std::runtime_error("port must be an integer in [0, 65535]");
         }
         config.port = static_cast<std::uint16_t>(*port);
+    }
+    if (doc.contains("grpc_port")) {
+        const auto port = json_integer(doc["grpc_port"]);
+        if (!port || *port > 65535) {
+            throw std::runtime_error("grpc_port must be an integer in [0, 65535]");
+        }
+#ifndef LIM_GRPC_RPC
+        throw std::runtime_error("grpc_port requires a build with --grpc_rpc=y");
+#else
+        if (*port != 0 && *port == config.port) {
+            throw std::runtime_error("grpc_port must differ from the HTTP port");
+        }
+        config.grpc_port = static_cast<std::uint16_t>(*port);
+#endif
     }
 
     if (doc.contains("allowed_origins")) {

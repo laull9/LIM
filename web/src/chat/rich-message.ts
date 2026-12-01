@@ -8,9 +8,17 @@ const encryption = z.object({
   alg: z.literal('AES-256-GCM'), key_base64: z.string(), iv_base64: z.string(), sha256_hex: z.string(),
 })
 const mediaFields = { mediaId: uuid, mime: z.string(), encryption: encryption.optional() }
+const mediaPreview = z.object({
+  ...mediaFields, size: z.number().int().positive().max(64 * 1024),
+  width: z.number().int().positive().max(512), height: z.number().int().positive().max(512),
+})
 const media = z.object({
   ...mediaFields, name: z.string(), size: z.number().nonnegative(),
   width: z.number().optional(), height: z.number().optional(), duration: z.number().optional(),
+  preview: mediaPreview.optional().catch(undefined),
+  videoEncryption: z.object({
+    alg: z.literal('AES-256-GCM-CHUNKED-v1'), key_base64: z.base64(), nonce_base64: z.base64(),
+  }).optional(),
 })
 const voice = z.object({
   ...mediaFields, duration: z.number().nonnegative(), waveform: z.array(z.number()),
@@ -18,6 +26,7 @@ const voice = z.object({
 })
 const reply = z.object({ seq: sequence, sender: z.string(), preview: z.string() })
 export type MediaRef = z.infer<typeof media>
+export type MediaPreview = z.infer<typeof mediaPreview>
 export type VoiceRef = z.infer<typeof voice>
 export type ReplyRef = z.infer<typeof reply>
 
@@ -148,9 +157,12 @@ export function parseRichMessage(contentType: SendContentType | 'application/oct
 }
 
 export function hasEncryptedAttachments(payload: RichPayload): boolean {
+  const protectedPreview = (media: MediaRef) => !media.preview || media.preview.encryption?.alg === 'AES-256-GCM'
   switch (payload.kind) {
-    case 'image': return payload.images.length > 0 && payload.images.every((image) => image.encryption?.alg === 'AES-256-GCM')
-    case 'video': return payload.video.encryption?.alg === 'AES-256-GCM'
+    case 'image': return payload.images.length > 0 && payload.images.every((image) =>
+      image.encryption?.alg === 'AES-256-GCM' && protectedPreview(image))
+    case 'video': return (payload.video.encryption?.alg === 'AES-256-GCM'
+      || payload.video.videoEncryption?.alg === 'AES-256-GCM-CHUNKED-v1') && protectedPreview(payload.video)
     case 'voice': return payload.voice.encryption?.alg === 'AES-256-GCM'
     case 'file': return payload.file.encryption?.alg === 'AES-256-GCM'
     default: return true

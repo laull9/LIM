@@ -130,3 +130,40 @@ jobs:
           docker buildx imagetools create "${args[@]}" \
             "$IMAGE@$(cat digest-amd64.txt)" "$IMAGE@$(cat digest-arm64.txt)"
           docker buildx imagetools inspect "${tags[0]}"
+
+  verify:
+    name: Verify anonymous Compose deployment (${{ matrix.arch }})
+    needs: publish
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Pull and start the published image without registry credentials
+        shell: bash
+        run: |
+          export DOCKER_CONFIG=$(mktemp -d)
+          export LIM_IMAGE_TAG="$GITHUB_REF_NAME"
+          export LIM_PORT=18080
+          trap 'docker compose down -v' EXIT
+          docker compose up -d --wait --wait-timeout 60
+          image=$(docker compose config --images)
+          test "$(docker image inspect --format '{{.Architecture}}' "$image")" = '${{ matrix.arch }}'
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
+          curl -fsS http://127.0.0.1:18080/health/ready
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            unset LIM_IMAGE_TAG
+            docker compose up -d --wait --wait-timeout 60
+            latest=$(docker compose config --images)
+            test "$latest" = "ghcr.io/${GITHUB_REPOSITORY,,}:latest"
+            test "$(docker image inspect --format '{{.Id}}' "$latest")" = "$(docker image inspect --format '{{.Id}}' "$image")"
+          fi

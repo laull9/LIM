@@ -45,6 +45,11 @@ struct StoredMedia {
     std::vector<std::byte> content;
 };
 
+struct MediaUploadProgress {
+    bool complete;
+    std::vector<Sequence> received;
+};
+
 enum class StorageOpenError {
     InvalidConfiguration,
     ConnectionFailed,
@@ -380,6 +385,8 @@ class Store : public Chat {
     [[nodiscard]] virtual Result<void> put_media_chunk(const Session& session, Id conversation,
                                                        Id media_id, Sequence chunk_index,
                                                        std::span<const std::byte> data) = 0;
+    [[nodiscard]] virtual Result<MediaUploadProgress> media_upload_progress(
+        const Session& session, Id conversation, Id media_id) = 0;
     [[nodiscard]] virtual Result<MediaMeta> complete_media_upload(const Session& session,
                                                                   Id conversation, Id media_id,
                                                                   Sequence expected_chunks) = 0;

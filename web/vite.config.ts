@@ -21,7 +21,7 @@ const socketProxy: ProxyOptions = {
     })
   },
 }
-const proxy = { '/rpc': target, '/v1/': socketProxy }
+const proxy = { '/rpc': target, '/lim.rpc.v1.Chat/': target, '/v1/': socketProxy }
 
 export default defineConfig(({ command, isPreview }) => {
   const bundledDev = command === 'serve' && !isPreview && process.env.VITEST !== 'true'

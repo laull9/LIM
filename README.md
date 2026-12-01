@@ -6,16 +6,16 @@ LIM 是面向单聊、小群和 Agent Harness 的轻量聊天服务器项目。�
 | --- | --- | --- |
 | `lim_core` | `lim.chat`、`lim.frame` | 发送与补齐接口、值类型、有界二进制拆帧 |
 | `lim_storage` | `lim.storage` | 运行时选择 SQLite 或 PostgreSQL，初始化存储并实现 `Chat` 与可信宿主管理 |
-| `lim-server` | 独立服务 | JSON-RPC 2.0、二进制 HTTP、长轮询、WebSocket (`lim.v1`)、MLS 目录/投递与 WebRTC 信令 |
+| `lim-server` | 独立服务 | gRPC/gRPC-Web、JSON-RPC 2.0、二进制 HTTP、长轮询、WebSocket (`lim.v1`)、MLS 目录/投递与 WebRTC 信令 |
 | `lim_frame_test`、`lim_storage_test` | 测试入口 | 拆帧单测与两种真实数据库的共享契约测试 |
 
 ## Docker 部署
 
-GHCR 镜像发布后，在仓库根目录运行 `docker compose up -d`，然后打开 [localhost:8080](http://localhost:8080/)。镜像内包含 Web 前端、`lim-server` 和同源反向代理，SQLite 与配置保存在数据卷。部署公网域名、从源码构建和选择镜像版本见 [容器部署](docs/deployment.md)。
+在仓库根目录运行 `docker compose up -d`，然后打开 [localhost:8080](http://localhost:8080/)。同一条命令也会拉取最新稳定镜像并更新已有容器。镜像内包含 Web 前端、`lim-server` 和同源反向代理，gRPC 默认启用，SQLite 与配置保存在数据卷。公网域名、从源码构建和固定版本见 [容器部署](docs/deployment.md)。
 
 ## 构建与测试
 
-需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。构建独立服务还需要 libcurl 7.85+ 和 libfido2 1.14+ 开发包。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。xmake 会获取固定版本的 standalone Asio 1.36.0 和 yyjson 0.12.0。
+需要 xmake 3.1.2+、支持 C++23 命名模块和 `std::expected` 的工具链，以及 pkg-config 能找到的 SQLite 3.37+、libpq 14+ 和 OpenSSL 3.0+ `libcrypto` 开发包。独立服务还需要 libcurl 7.85+、libfido2 1.14+ 与 [gRPC 构建依赖](docs/rpc.md#grpc)。Clang 工具链需要同版本的 `clang-scan-deps`。使用包管理器安装系统库，配在非标准目录时用 `PKG_CONFIG_PATH` 指向对应的 `.pc` 目录。xmake 会获取固定版本的 standalone Asio 1.36.0 和 yyjson 0.12.0。
 
 ```sh
 xmake f -m debug --toolchain=clang -o build/xmake
@@ -100,6 +100,8 @@ xmake project -k compile_commands --lsp=clangd build/ide
 ## 独立服务
 
 `lim-server` 通过 `--config FILE` 启动。依赖、设备和操作员凭据配置、方法表及请求示例见 [JSON-RPC 2.0](docs/rpc.md)。原始正文收发和低开销在线提示见 [二进制 HTTP](docs/protocol.md)。
+
+发送、补齐和会话列表默认支持 [gRPC 与 gRPC-Web](docs/rpc.md#grpc)。图片缩略图、视频点播和上传续传见 [媒体协议](docs/protocol.md#图片视频与续传)。
 
 [LIM Web demo](web/README.md#启动双端-demo) 用临时 SQLite 数据库注册两个演示账号、登录并自动登记设备，在两个隔离浏览器上下文中完成收发。也可以连接现有服务；受控设备令牌入口仍然保留。
 

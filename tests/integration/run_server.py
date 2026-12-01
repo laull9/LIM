@@ -44,7 +44,7 @@ def digest(name):
 
 
 @contextmanager
-def running_server(test, config, env, *, with_pid=False):
+def running_server(test, config, env, *, with_pid=False, with_grpc=False):
     log = config.with_suffix(".log")
     with log.open("w+") as output:
         with subprocess.Popen([test, "--config", config], env=env, text=True,
@@ -58,7 +58,13 @@ def running_server(test, config, env, *, with_pid=False):
                 line = process.stdout.readline()
                 assert line.startswith(expected), line
                 port = int(line.removeprefix(expected))
-                yield (port, process.pid) if with_pid else port
+                if with_grpc:
+                    prefix = "gRPC listening 127.0.0.1:"
+                    announced = process.stdout.readline()
+                    assert announced.startswith(prefix), announced
+                    yield port, int(announced.removeprefix(prefix))
+                else:
+                    yield (port, process.pid) if with_pid else port
                 process.terminate()
                 exit_code = process.wait(timeout=10)
                 assert exit_code == 0, f"lim-server exited with {exit_code}"
@@ -505,11 +511,17 @@ def verify_accounts(client, port):
         json.dumps({"mime_type": "video/mp4", "filename": "clip.mp4"}).encode(),
         {**alice_headers, "Content-Type": "application/json"})
     assert status == 200, (status, init_body)
-    upload_id = json.loads(init_body)["media_id"]
+    initialized = json.loads(init_body)
+    assert initialized["resume"] is True
+    upload_id = initialized["media_id"]
+    progress_path = f"/v1/conversations/{direct}/media-uploads/{upload_id}"
+    assert client.request("GET", progress_path, headers=bob_headers)[0] == 404
     part0, part1 = b"A" * 1024, b"B" * 512
     assert client.request(
         "PUT", f"/v1/conversations/{direct}/media-uploads/{upload_id}/chunks/0",
         part0, {**alice_headers, "Content-Type": "application/octet-stream"})[0] == 200
+    status, progress = client.request("GET", progress_path, headers=alice_headers)
+    assert status == 200 and json.loads(progress) == {"complete": False, "received": [0]}
     assert client.request(
         "PUT", f"/v1/conversations/{direct}/media-uploads/{upload_id}/chunks/1",
         part1, {**alice_headers, "Content-Type": "application/octet-stream"})[0] == 200
@@ -523,6 +535,8 @@ def verify_accounts(client, port):
         json.dumps({"chunks": 2}).encode(),
         {**alice_headers, "Content-Type": "application/json"})
     assert status == 200 and json.loads(done_body)["size"] == len(part0) + len(part1), (status, done_body)
+    status, progress = client.request("GET", progress_path, headers=alice_headers)
+    assert status == 200 and json.loads(progress) == {"complete": True, "received": [0, 1]}
     status, combined = client.request(
         "GET", f"/v1/conversations/{direct}/media/{upload_id}", headers=bob_headers)
     assert status == 200 and combined == part0 + part1, (status, len(combined))
@@ -801,6 +815,17 @@ def verify_calls(client, port, alice, bob, bob2, third, direct):
             expect(b1, "call.ice", key, candidate=candidate)
             b1.send("call.ice", **fields, target_device=alice["device"], candidate=candidate)
             expect(caller, "call.ice", key, candidate=candidate)
+            restart_id = uid(1310)
+            b2.send("call.restart_request", **fields, target_device=alice["device"])
+            assert b2.recv_json("error")["call_id"] == key
+            b1.send("call.restart_request", **fields, target_device=alice["device"])
+            expect(caller, "call.restart_request", key)
+            caller.send("call.restart_offer", **fields, target_device=bob["device"],
+                        restart_id=restart_id, sdp="restart offer")
+            expect(b1, "call.restart_offer", key, restart_id=restart_id, sdp="restart offer")
+            b1.send("call.restart_answer", **fields, target_device=alice["device"],
+                    restart_id=restart_id, sdp="restart answer")
+            expect(caller, "call.restart_answer", key, restart_id=restart_id, sdp="restart answer")
             b1.send("call.hangup", **fields, reason="normal")
             expect(caller, "call.hangup", key, reason="normal")
             b2.send("ping")
@@ -817,13 +842,13 @@ def verify_calls(client, port, alice, bob, bob2, third, direct):
             prefs("nobody")
             key = uid(1303)
             invite(caller, key)
-            expect(caller, "call.reject", key, reason="declined")
+            expect(caller, "call.reject", key, reason="declined", detail="restricted")
             assert success(client, "contact.remove", {**common, "account_id": alice["account"]},
                            "bob_account") == {"ok": True}
             prefs("contacts_only")
             key = uid(1304)
             invite(caller, key)
-            expect(caller, "call.reject", key, reason="declined")
+            expect(caller, "call.reject", key, reason="declined", detail="restricted")
             for receiver in (b1, b2):
                 receiver.send("ping")
                 receiver.recv_json("pong")
@@ -850,7 +875,7 @@ def verify_calls(client, port, alice, bob, bob2, third, direct):
             b2.recv_json("catalog.changed")
             key = uid(1307)
             invite(caller, key)
-            expect(caller, "call.reject", key, reason="declined")
+            expect(caller, "call.reject", key, reason="declined", detail="restricted")
             b2.send("ping")
             b2.recv_json("pong")
             assert success(client, "contact.unblock", {**common, "account_id": alice["account"]},
@@ -876,9 +901,31 @@ def verify_calls(client, port, alice, bob, bob2, third, direct):
             caller.socket.sendall(client_frame(oversized))
             assert caller.recv_frame()[0] == 8
 
+    with WebSocket(port) as caller, WebSocket(port) as callee, WebSocket(port) as restored:
+        caller.authenticate(alice["access_token"])
+        callee.authenticate(bob["access_token"])
+        restored.authenticate(bob["access_token"])
+        key, token = uid(1320), uid(1321)
+        fields = {"call_id": key, "conversation_id": direct}
+        invite(caller, key)
+        expect(callee, "call.invite", key)
+        expect(restored, "call.invite", key)
+        callee.send("call.accept", **fields, sdp="answer", resume_token=token)
+        expect(caller, "call.accept", key)
+        expect(restored, "call.answered_elsewhere", key)
+        callee.socket.shutdown(socket.SHUT_RDWR)
+        expect(caller, "call.resumed", key, peer_online=False)
+        restored.send("call.resume", **fields, resume_token=uid(1322))
+        assert restored.recv_json("error")["call_id"] == key
+        restored.send("call.resume", **fields, resume_token=token)
+        expect(restored, "call.resumed", key, peer_online=True)
+        expect(caller, "call.resumed", key, peer_online=True)
+        restored.send("call.hangup", **fields, reason="normal")
+        expect(caller, "call.hangup", key, reason="normal")
+
     after = success(client, "conversation.events", log_args, "alice_account")
     assert after["up_to"] == before["up_to"] and after["events"] == before["events"]
-    print("RTC credentials, two-device ringing, ICE, timeout, disconnect and privacy verified", flush=True)
+    print("RTC credentials, two-device ringing, ICE restart, signaling resume and privacy verified", flush=True)
 
 
 def verify_media_budget(client, room, headers):
@@ -1056,7 +1103,8 @@ def verify_mls_calls(port, room, alice, bob, unenrolled):
         caller.authenticate(alice["access_token"])
         outside.authenticate(unenrolled["access_token"])
         caller.send("call.invite", **fields, media="audio", sdp="no enrolled recipient online")
-        assert caller.recv_json("call.reject")["reason"] == "declined"
+        rejected = caller.recv_json("call.reject")
+        assert (rejected["reason"], rejected.get("detail")) == ("declined", "offline"), rejected
         outside.send("ping")
         outside.recv_json("pong")
 
