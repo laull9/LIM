@@ -37,7 +37,7 @@ RUN xmake f -y -m release --toolchain=clang --bin=/usr/lib/llvm-20/bin --runtime
 FROM ${UBUNTU_IMAGE} AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates caddy curl jq libcurl4t64 libfido2-1 libpq5 libsqlite3-0 \
-    libgrpc++1.51t64 libprotobuf32t64 libstdc++6 zlib1g \
+    libgrpc++1.51t64 libprotobuf32t64 libstdc++6 libatomic1 zlib1g \
     libssl3t64 openssl tini util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 0700 -o 10001 -g 10001 /data
@@ -45,6 +45,7 @@ COPY --from=server-build /out/lim-server /usr/local/bin/lim-server
 COPY --from=web-build /build/web/dist/ /srv/lim/
 COPY deploy/Caddyfile /etc/caddy/Caddyfile
 COPY --chmod=755 deploy/entrypoint.sh /usr/local/bin/lim-entrypoint
+RUN /usr/local/bin/lim-server --help > /dev/null
 ENV HOME=/data
 USER 10001:10001
 WORKDIR /data
